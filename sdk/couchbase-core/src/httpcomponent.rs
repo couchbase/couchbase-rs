@@ -26,7 +26,7 @@ use crate::retrybesteffort::BackoffCalculator;
 use crate::service_type::ServiceType;
 use crate::util::get_host_port_from_uri;
 use rand::{Rng, RngExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
@@ -43,6 +43,34 @@ pub(crate) struct HttpComponent<C: Client> {
 pub(crate) struct HttpComponentState {
     endpoints: HashMap<String, NetworkAndCanonicalEndpoint>,
     authenticator: Authenticator,
+    node_uuids: NodeUuids,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct NodeUuids {
+    /// Node UUID to endpoint id
+    pub endpoint_ids: HashMap<String, String>,
+    /// Whether different node UUIDs map to the same host and port, e.g. when connecting through
+    /// Private Links.
+    pub shared_endpoint: bool,
+}
+
+impl NodeUuids {
+    pub fn new(
+        endpoint_ids: HashMap<String, String>,
+        endpoints: &HashMap<String, NetworkAndCanonicalEndpoint>,
+    ) -> Self {
+        let mut network_endpoints = HashSet::with_capacity(endpoint_ids.len());
+        let shared_endpoint = endpoint_ids
+            .values()
+            .filter_map(|endpoint_id| endpoints.get(endpoint_id))
+            .any(|endpoint| !network_endpoints.insert(endpoint.network_endpoint.as_str()));
+
+        Self {
+            endpoint_ids,
+            shared_endpoint,
+        }
+    }
 }
 
 pub(crate) struct HttpEndpointProperties {
@@ -102,9 +130,55 @@ impl<C: Client> HttpComponent<C> {
         &self,
         endpoint_id: &str,
     ) -> error::Result<(Arc<C>, HttpEndpointProperties)> {
-        let mut guard = self.state.lock().unwrap();
-        let state = &*guard;
+        let guard = self.state.lock().unwrap();
+        self.specific_endpoint(&guard, endpoint_id)
+    }
 
+    pub fn select_node_endpoint(
+        &self,
+        node_uuid: &str,
+    ) -> error::Result<(Arc<C>, String, HttpEndpointProperties)> {
+        let guard = self.state.lock().unwrap();
+        let endpoint_id = guard
+            .node_uuids
+            .endpoint_ids
+            .get(node_uuid)
+            .ok_or_else(|| {
+                error::Error::from(ErrorKind::NodeNotKnown {
+                    node_uuid: node_uuid.to_string(),
+                })
+            })?;
+        let (client, endpoint) = self.specific_endpoint(&guard, endpoint_id)?;
+        Ok((client, endpoint_id.clone(), endpoint))
+    }
+
+    /// `preferred` if it is a known node UUID, and otherwise the UUID of a node selected at
+    /// random. `None` if no node UUIDs are known. Checked under one lock, so that the choice
+    /// reflects a single config.
+    pub fn select_node_uuid(&self, preferred: Option<&str>) -> Option<String> {
+        let guard = self.state.lock().unwrap();
+        let endpoint_ids = &guard.node_uuids.endpoint_ids;
+        if let Some(preferred) = preferred.filter(|uuid| endpoint_ids.contains_key(*uuid)) {
+            return Some(preferred.to_string());
+        }
+        if endpoint_ids.is_empty() {
+            return None;
+        }
+
+        let idx = rand::rng().random_range(0..endpoint_ids.len());
+        endpoint_ids.keys().nth(idx).cloned()
+    }
+
+    /// Whether different nodes share the same host and port, so they cannot be told apart.
+    pub fn nodes_share_endpoint(&self) -> bool {
+        self.state.lock().unwrap().node_uuids.shared_endpoint
+    }
+
+    fn specific_endpoint(
+        &self,
+        state: &HttpComponentState,
+        endpoint_id: &str,
+    ) -> error::Result<(Arc<C>, HttpEndpointProperties)> {
         let mut found_endpoint = None;
         for (ep_id, endpoint) in &state.endpoints {
             if ep_id == endpoint_id {
@@ -225,6 +299,34 @@ impl<C: Client> HttpComponent<C> {
         .await
     }
 
+    /// Like `orchestrate_endpoint`, but sends the request to the node with `node_uuid` when given.
+    /// The node is resolved when called, so that node UUIDs follow the latest config.
+    pub async fn orchestrate_node_endpoint<Resp, Fut>(
+        &self,
+        node_uuid: Option<&str>,
+        operation: impl Fn(Arc<C>, String, String, String, Auth) -> Fut + Send + Sync,
+    ) -> error::Result<Resp>
+    where
+        C: Client,
+        Fut: Future<Output = error::Result<Resp>> + Send,
+        Resp: Send,
+    {
+        let Some(node_uuid) = node_uuid else {
+            return self.orchestrate_endpoint(None, operation).await;
+        };
+
+        let (client, endpoint_id, endpoint) = self.select_node_endpoint(node_uuid)?;
+
+        operation(
+            client,
+            endpoint_id,
+            endpoint.endpoint,
+            endpoint.canonical_endpoint,
+            endpoint.auth,
+        )
+        .await
+    }
+
     pub fn get_all_targets<T>(
         &self,
         endpoint_ids_to_ignore: &[String],
@@ -293,10 +395,61 @@ impl HttpComponentState {
         Self {
             endpoints,
             authenticator,
+            node_uuids: NodeUuids::default(),
         }
+    }
+
+    pub fn with_node_uuids(mut self, node_uuids: NodeUuids) -> Self {
+        self.node_uuids = node_uuids;
+        self
     }
 }
 
 pub(crate) trait NodeTarget {
     fn new(endpoint: String, canonical_endpoint: String, auth: Auth) -> Self;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NodeUuids;
+    use crate::componentconfigs::NetworkAndCanonicalEndpoint;
+    use std::collections::HashMap;
+
+    fn endpoint(url: &str) -> NetworkAndCanonicalEndpoint {
+        NetworkAndCanonicalEndpoint {
+            network_endpoint: url.to_string(),
+            canonical_endpoint: url.to_string(),
+        }
+    }
+
+    fn node_uuids_with_urls(url_a: &str, url_c: &str) -> NodeUuids {
+        NodeUuids::new(
+            HashMap::from([
+                ("uuid-a".to_string(), "ep-a-8091".to_string()),
+                ("uuid-c".to_string(), "ep-c-8091".to_string()),
+            ]),
+            &HashMap::from([
+                ("ep-a-8091".to_string(), endpoint(url_a)),
+                ("ep-c-8091".to_string(), endpoint(url_c)),
+            ]),
+        )
+    }
+
+    fn node_uuids() -> NodeUuids {
+        node_uuids_with_urls("http://a:8093", "http://c:8093")
+    }
+
+    // Two node UUIDs behind one address, as seen through Capella Private Link.
+    fn shared_node_uuids() -> NodeUuids {
+        node_uuids_with_urls("https://pl.example:18093", "https://pl.example:18093")
+    }
+
+    #[test]
+    fn node_uuids_shared_endpoint_detection() {
+        assert!(!node_uuids().shared_endpoint);
+        assert!(shared_node_uuids().shared_endpoint);
+        // Same host, different port is still individually addressable.
+        assert!(!node_uuids_with_urls("http://a:8093", "http://a:9093").shared_endpoint);
+        assert!(!NodeUuids::default().shared_endpoint);
+    }
 }

@@ -103,6 +103,7 @@ impl PerformerService for Performer {
             sdk::Caps::SdkHttp400InvalidArgument,
             sdk::Caps::SdkSearchCustomScriptQueries,
             sdk::Caps::SdkSubdocIncreasedMaxPaths,
+            sdk::Caps::SdkConversationalQuery,
         ]
         .into_iter()
         .map(|c| c.into())
