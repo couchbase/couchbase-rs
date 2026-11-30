@@ -110,7 +110,14 @@ impl Scope {
         opts: impl Into<Option<QueryOptions>>,
     ) -> error::Result<QueryResult> {
         let statement: String = statement.into();
-        let span = create_span!("query").with_statement(&statement);
+        let opts: Option<QueryOptions> = opts.into();
+        let uses_parameters = opts.as_ref().is_some_and(|o| {
+            o.positional_parameters
+                .as_ref()
+                .is_some_and(|p| !p.is_empty())
+                || o.named_parameters.as_ref().is_some_and(|p| !p.is_empty())
+        });
+        let span = create_span!("query").with_statement(&statement, uses_parameters);
         let keyspace = self.keyspace();
         let ctx = self
             .tracing_client
@@ -118,7 +125,7 @@ impl Scope {
             .await;
         let result = self
             .query_client
-            .query(statement, opts.into())
+            .query(statement, opts)
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
