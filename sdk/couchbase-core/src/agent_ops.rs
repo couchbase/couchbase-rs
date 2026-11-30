@@ -495,7 +495,11 @@ impl Agent {
                 .execute_observable_operation(
                     Some(crate::tracingcomponent::SERVICE_VALUE_QUERY),
                     Keyspace::Cluster,
-                    create_span!("query").with_statement(opts.statement.as_deref().unwrap_or("")),
+                    create_span!("query").with_statement(
+                        opts.statement.as_deref().unwrap_or(""),
+                        opts.args.as_ref().is_some_and(|a| !a.is_empty())
+                            || opts.named_args.as_ref().is_some_and(|a| !a.is_empty()),
+                    ),
                     || self.inner.query.query(opts),
                 )
                 .await;
@@ -510,7 +514,11 @@ impl Agent {
                 .execute_observable_operation(
                     Some(crate::tracingcomponent::SERVICE_VALUE_QUERY),
                     Keyspace::Cluster,
-                    create_span!("query").with_statement(opts.statement.as_deref().unwrap_or("")),
+                    create_span!("query").with_statement(
+                        opts.statement.as_deref().unwrap_or(""),
+                        opts.args.as_ref().is_some_and(|a| !a.is_empty())
+                            || opts.named_args.as_ref().is_some_and(|a| !a.is_empty()),
+                    ),
                     || self.inner.query.prepared_query(opts),
                 )
                 .await;
@@ -1291,8 +1299,11 @@ impl Agent {
                 .execute_observable_operation(
                     Some(crate::tracingcomponent::SERVICE_VALUE_ANALYTICS),
                     Keyspace::Cluster,
-                    create_span!("analytics")
-                        .with_statement(opts.statement.as_deref().unwrap_or("")),
+                    create_span!("analytics").with_statement(
+                        opts.statement.as_deref().unwrap_or(""),
+                        opts.args.as_ref().is_some_and(|a| !a.is_empty())
+                            || opts.named_args.as_ref().is_some_and(|a| !a.is_empty()),
+                    ),
                     || self.inner.analytics.query(opts),
                 )
                 .await;

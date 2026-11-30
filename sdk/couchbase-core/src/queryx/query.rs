@@ -199,12 +199,18 @@ impl<C: Client> Query<C> {
     otel.kind = SPAN_ATTRIB_OTEL_KIND_CLIENT_VALUE,
     db.system.name = SPAN_ATTRIB_DB_SYSTEM_VALUE,
     couchbase.service = SERVICE_VALUE_QUERY,
-    db.query.text = opts.statement.as_deref().unwrap_or(""),
+    db.query.text,
     couchbase.cluster.name,
     couchbase.cluster.uuid,
     ))]
     async fn query_with_span(&self, opts: &QueryOptions) -> error::Result<QueryRespReader> {
-        self.tracing.record_cluster_labels(&Span::current());
+        let span = Span::current();
+        self.tracing.record_cluster_labels(&span);
+        let uses_parameters = opts.args.as_ref().is_some_and(|a| !a.is_empty())
+            || opts.named_args.as_ref().is_some_and(|a| !a.is_empty());
+        if uses_parameters {
+            span.record("db.query.text", opts.statement.as_deref().unwrap_or(""));
+        }
         self.query(opts).await
     }
 

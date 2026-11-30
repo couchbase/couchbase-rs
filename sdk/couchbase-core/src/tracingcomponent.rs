@@ -198,6 +198,7 @@ macro_rules! create_span {
                 couchbase.scope.name = tracing::field::Empty,
                 couchbase.collection.name = tracing::field::Empty,
                 couchbase.durability = tracing::field::Empty,
+                db.query.text = tracing::field::Empty,
             ),
         )
     };
@@ -503,8 +504,10 @@ impl SpanBuilder {
         self
     }
 
-    pub fn with_statement(self, statement: &str) -> Self {
-        self.span.record("db.query.text", statement);
+    pub fn with_statement(self, statement: &str, uses_parameters: bool) -> Self {
+        if uses_parameters {
+            self.span.record("db.query.text", statement);
+        }
         self
     }
 
