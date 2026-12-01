@@ -15,7 +15,9 @@
  *  * limitations under the License.
  *
  */
-use crate::clients::agent_provider::CouchbaseAgentProvider;
+use crate::clients::agent_provider::{
+    cluster_drop_signal, ClusterDropGuard, ClusterDropSignal, CouchbaseAgentProvider,
+};
 use crate::clients::bucket_client::{
     BucketClient, BucketClientBackend, Couchbase2BucketClient, CouchbaseBucketClient,
 };
@@ -221,6 +223,11 @@ impl ClusterClient {
 }
 
 struct CouchbaseClusterBackend {
+    // First, so it drops first: the moment the last `Cluster` handle goes,
+    // every handle derived from it fails with ClusterDropped, and any bucket
+    // agent bootstrap still in flight stops and releases the agent manager.
+    _drop_guard: ClusterDropGuard,
+    drop_signal: ClusterDropSignal,
     agent_manager: Arc<OnDemandAgentManager>,
     default_retry_strategy: Arc<dyn RetryStrategy>,
     // We keep a reference to these for calls to set_authenticator.
@@ -313,7 +320,10 @@ impl CouchbaseClusterBackend {
 
         let mgr = OnDemandAgentManager::new(core_opts).await?;
 
+        let (drop_guard, drop_signal) = cluster_drop_signal();
         Ok(Self {
+            _drop_guard: drop_guard,
+            drop_signal,
             agent_manager: Arc::new(mgr),
             default_retry_strategy,
             use_tls: use_ssl,
@@ -324,7 +334,11 @@ impl CouchbaseClusterBackend {
 
     fn bucket(&self, name: String) -> CouchbaseBucketClient {
         CouchbaseBucketClient::new(
-            CouchbaseAgentProvider::with_bucket(self.agent_manager.clone(), name.clone()),
+            CouchbaseAgentProvider::with_bucket(
+                self.agent_manager.clone(),
+                name.clone(),
+                self.drop_signal.clone(),
+            ),
             name,
             self.default_retry_strategy.clone(),
         )
@@ -334,7 +348,7 @@ impl CouchbaseClusterBackend {
         let agent = self.agent_manager.get_cluster_agent();
 
         CouchbaseBucketMgmtClient::new(
-            CouchbaseAgentProvider::with_agent(agent.clone()),
+            CouchbaseAgentProvider::with_agent(agent.clone(), self.drop_signal.clone()),
             self.default_retry_strategy.clone(),
         )
     }
@@ -343,7 +357,7 @@ impl CouchbaseClusterBackend {
         let agent = self.agent_manager.get_cluster_agent();
 
         CouchbaseUserMgmtClient::new(
-            CouchbaseAgentProvider::with_agent(agent.clone()),
+            CouchbaseAgentProvider::with_agent(agent.clone(), self.drop_signal.clone()),
             self.default_retry_strategy.clone(),
         )
     }
@@ -352,7 +366,7 @@ impl CouchbaseClusterBackend {
         let agent = self.agent_manager.get_cluster_agent();
 
         CouchbaseQueryClient::new(
-            CouchbaseAgentProvider::with_agent(agent.clone()),
+            CouchbaseAgentProvider::with_agent(agent.clone(), self.drop_signal.clone()),
             self.default_retry_strategy.clone(),
         )
     }
@@ -361,7 +375,7 @@ impl CouchbaseClusterBackend {
         let agent = self.agent_manager.get_cluster_agent();
 
         CouchbaseSearchClient::new(
-            CouchbaseAgentProvider::with_agent(agent.clone()),
+            CouchbaseAgentProvider::with_agent(agent.clone(), self.drop_signal.clone()),
             self.default_retry_strategy.clone(),
         )
     }
@@ -370,7 +384,7 @@ impl CouchbaseClusterBackend {
         let agent = self.agent_manager.get_cluster_agent();
 
         CouchbaseDiagnosticsClient::new(
-            CouchbaseAgentProvider::with_agent(agent.clone()),
+            CouchbaseAgentProvider::with_agent(agent.clone(), self.drop_signal.clone()),
             self.default_retry_strategy.clone(),
         )
     }
@@ -378,7 +392,10 @@ impl CouchbaseClusterBackend {
     fn tracing_client(&self) -> CouchbaseTracingClient {
         let agent = self.agent_manager.get_cluster_agent();
 
-        CouchbaseTracingClient::new(CouchbaseAgentProvider::with_agent(agent.clone()))
+        CouchbaseTracingClient::new(CouchbaseAgentProvider::with_agent(
+            agent.clone(),
+            self.drop_signal.clone(),
+        ))
     }
 
     pub async fn set_authenticator(&self, authenticator: Authenticator) -> error::Result<()> {
