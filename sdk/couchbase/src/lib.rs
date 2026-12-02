@@ -193,6 +193,31 @@
 //! # }
 //! ```
 //!
+//! # Logging
+//!
+//! The SDK logs through the [`tracing`](https://docs.rs/tracing) crate, under the `couchbase`
+//! and `couchbase_core` targets. When no `tracing` subscriber is installed, `tracing` forwards
+//! the logs to the [`log`](https://docs.rs/log) crate instead, so loggers such as `env_logger`
+//! also receive them. Nothing is logged unless the application installs a subscriber or logger.
+//!
+//! SDK logs are what Couchbase Support needs to diagnose most issues, so enable them, at `info`
+//! or at least `warn`, before calling [`Cluster::connect`](cluster::Cluster::connect). For
+//! instance, with [`tracing-subscriber`](https://docs.rs/tracing-subscriber) and its
+//! `env-filter` feature:
+//!
+//! ```rust,ignore
+//! tracing_subscriber::fmt()
+//!     .with_env_filter("info,couchbase=info")
+//!     .init();
+//! ```
+//!
+//! If the application filters by target, as with `RUST_LOG=myapp=debug`, add the SDK to the
+//! filter: `RUST_LOG=myapp=debug,couchbase=info` (`couchbase` also covers `couchbase_core`).
+//!
+//! When `Cluster::connect` is first called in a process and no subscriber or logger enables
+//! the SDK's logs, the SDK prints a warning to stderr. Set the
+//! `COUCHBASE_DISABLE_LOGGING_WARNING=1` environment variable to silence it.
+//!
 //! # Architecture
 //!
 //! The SDK follows the Couchbase data model hierarchy:
@@ -266,6 +291,7 @@ pub mod durability_level;
 pub mod error;
 mod error_context;
 pub mod get_replica_strategy;
+mod logging_check;
 #[cfg(feature = "logging-meter")]
 pub mod logging_meter;
 pub mod management;
