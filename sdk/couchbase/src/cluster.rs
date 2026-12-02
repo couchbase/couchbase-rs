@@ -31,6 +31,7 @@ use crate::clients::query_client::QueryClient;
 use crate::clients::tracing_client::TracingClient;
 use crate::clients::user_mgmt_client::UserMgmtClient;
 use crate::error;
+use crate::logging_check::warn_if_logging_disabled;
 use crate::management::buckets::bucket_manager::BucketManager;
 use crate::management::users::user_manager::UserManager;
 use crate::options::cluster_options::ClusterOptions;
@@ -126,6 +127,8 @@ impl Cluster {
         if opts.log_redaction == Some(true) {
             set_log_redaction(true);
         }
+
+        warn_if_logging_disabled();
 
         info!("SDK Version: {}", env!("CARGO_PKG_VERSION"));
         // The options name no host, user or bucket: the authenticator renders as its type only.
