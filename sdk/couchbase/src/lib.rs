@@ -237,7 +237,8 @@
 //! | Feature | Default | Description |
 //! |---------|---------|-------------|
 //! | `default-tls` | ✅ | Alias for `rustls-tls` |
-//! | `rustls-tls` | ✅ | Use `rustls` for TLS (recommended) |
+//! | `rustls-tls` | ✅ | Use `rustls` for TLS with bundled Mozilla roots via `webpki-roots` (recommended) |
+//! | `rustls-tls-no-roots` | ❌ | Use `rustls` for TLS without bundling `webpki-roots` |
 //! | `native-tls` | ❌ | Use the platform's native TLS stack instead of `rustls` |
 //! | `logging-meter` | ✅ | Enable [`LoggingMeter`](logging_meter::LoggingMeter) (pulls in `hdrhistogram` and `tracing-subscriber`) |
 //! | `threshold-logging-tracer` | ✅ | Enable [`ThresholdLoggingTracer`](threshold_logging_tracer::ThresholdLoggingTracer) (pulls in `tracing-subscriber`) |

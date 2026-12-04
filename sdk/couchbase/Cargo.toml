@@ -24,7 +24,7 @@ rustls-pki-types = { version = "1.14", optional = true }
 serde = "1.0"
 serde_json = { version = "1.0", features = ["preserve_order"] }
 uuid = { version = "1.22", features = ["v4"] }
-webpki-roots = "1.0.11"
+webpki-roots = { version = "1.0.11", optional = true }
 
 couchbase-connstr = { path = "../couchbase-connstr", version = "1.1.0", default-features = false }
 couchbase-core = { path = "../couchbase-core", default-features = false, version = "1.1.0" }
@@ -48,7 +48,8 @@ tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
 [features]
 default = ["default-tls", "logging-meter", "threshold-logging-tracer", "dns-srv"]
 default-tls = ["rustls-tls"]
-rustls-tls = ["dep:tokio-rustls", "couchbase-core/rustls-tls", "dep:rustls-pki-types"]
+rustls-tls = ["rustls-tls-no-roots", "dep:webpki-roots"]
+rustls-tls-no-roots = ["dep:tokio-rustls", "couchbase-core/rustls-tls", "dep:rustls-pki-types"]
 native-tls = ["dep:tokio-native-tls", "couchbase-core/native-tls"]
 logging-meter = ["dep:hdrhistogram", "dep:tracing-subscriber"]
 threshold-logging-tracer = ["dep:tracing-subscriber"]

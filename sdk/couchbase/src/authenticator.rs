@@ -28,7 +28,7 @@ use std::fmt::{Debug, Display};
 #[cfg(feature = "native-tls")]
 use tokio_native_tls::native_tls::Identity;
 
-#[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+#[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 /// Specifies the authentication method used to connect to a Couchbase cluster.
@@ -148,7 +148,7 @@ impl From<Authenticator> for couchbase_core::authenticator::Authenticator {
 
 /// Authenticates to Couchbase using a client TLS certificate (mTLS).
 ///
-/// This variant is available when the `rustls-tls` feature is enabled (and `native-tls` is not).
+/// This variant is available when `rustls-tls` or `rustls-tls-no-roots` is enabled (and `native-tls` is not).
 /// Provide a certificate chain and private key to establish mutual TLS with the cluster.
 ///
 /// Can be converted into an [`Authenticator`] with `.into()`.
@@ -173,7 +173,7 @@ impl From<Authenticator> for couchbase_core::authenticator::Authenticator {
 ///
 /// let auth = CertificateAuthenticator::new(certs, key);
 /// ```
-#[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+#[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
 #[derive(Debug, PartialEq, Eq)]
 pub struct CertificateAuthenticator {
     /// The client certificate chain (leaf first).
@@ -182,7 +182,7 @@ pub struct CertificateAuthenticator {
     pub private_key: PrivateKeyDer<'static>,
 }
 
-#[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+#[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
 impl Clone for CertificateAuthenticator {
     fn clone(&self) -> Self {
         Self {
@@ -192,7 +192,7 @@ impl Clone for CertificateAuthenticator {
     }
 }
 
-#[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+#[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
 impl CertificateAuthenticator {
     /// Creates a new `CertificateAuthenticator` from a certificate chain and private key.
     pub fn new(
@@ -206,7 +206,7 @@ impl CertificateAuthenticator {
     }
 }
 
-#[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+#[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
 impl From<CertificateAuthenticator> for Authenticator {
     fn from(value: CertificateAuthenticator) -> Self {
         Authenticator::CertificateAuthenticator(value)

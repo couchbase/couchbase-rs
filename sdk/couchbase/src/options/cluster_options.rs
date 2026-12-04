@@ -34,7 +34,7 @@ use tracing::debug;
 #[cfg(feature = "native-tls")]
 use tokio_native_tls::native_tls::Identity;
 
-#[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+#[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
 use {
     couchbase_core::insecure_certverfier::InsecureCertVerifier,
     tokio_rustls::rustls::client::Resumption,
@@ -42,8 +42,10 @@ use {
     tokio_rustls::rustls::pki_types::pem::{PemObject, SectionKind},
     tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer},
     tokio_rustls::rustls::RootCertStore,
-    webpki_roots::TLS_SERVER_ROOTS,
 };
+
+#[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+use webpki_roots::TLS_SERVER_ROOTS;
 
 /// Configuration options for connecting to a Couchbase cluster.
 ///
@@ -512,9 +514,9 @@ pub struct TlsOptions {
     /// This is **insecure** and should only be used for development or testing.
     pub danger_accept_invalid_certs: Option<bool>,
 
-    /// Custom CA certificates to trust. When set, only these CAs (plus the system
-    /// roots) are trusted. Overrides the default Capella CA.
-    #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+    /// Custom CA certificates to trust. When set, only these CAs are trusted
+    /// (overrides the default Capella CA and bundled roots).
+    #[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
     pub ca_certificates: Option<Vec<CertificateDer<'static>>>,
 
     /// Custom CA certificates to trust. When set, only these CAs (plus the system
@@ -548,14 +550,14 @@ impl TlsOptions {
     }
 
     /// Adds a single CA certificate to the trust store.
-    #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+    #[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
     pub fn add_ca_certificate(mut self, cert: CertificateDer<'static>) -> Self {
         self.ca_certificates.get_or_insert_with(Vec::new).push(cert);
         self
     }
 
     /// Adds multiple CA certificates to the trust store.
-    #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+    #[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
     pub fn add_ca_certificates<T: IntoIterator<Item = CertificateDer<'static>>>(
         mut self,
         certs: T,
@@ -599,7 +601,7 @@ impl TlsOptions {
         self
     }
 
-    #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+    #[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
     pub(crate) fn try_into_tls_config(
         self,
         auth: &Authenticator,
@@ -621,9 +623,12 @@ impl TlsOptions {
                 store
             }
             None => {
+                #[cfg(feature = "rustls-tls")]
                 let mut store = RootCertStore {
                     roots: TLS_SERVER_ROOTS.to_vec(),
                 };
+                #[cfg(not(feature = "rustls-tls"))]
+                let mut store = RootCertStore::empty();
 
                 debug!("Adding Capella root CA to trust store");
                 let certs =
@@ -727,7 +732,7 @@ impl TlsOptions {
     }
 }
 
-#[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+#[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
 impl Display for TlsOptions {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(f, "rustls-tls")
@@ -862,5 +867,38 @@ impl Display for ClusterOptions {
             self.orphan_reporter_options,
             self.log_redaction
         )
+    }
+}
+
+#[cfg(all(test, feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
+mod tests {
+    use super::*;
+    use crate::authenticator::PasswordAuthenticator;
+
+    fn test_auth() -> Authenticator {
+        PasswordAuthenticator::new("user", "pass").into()
+    }
+
+    #[test]
+    fn tls_config_builds_with_default_roots() {
+        TlsOptions::new()
+            .try_into_tls_config(&test_auth())
+            .expect("default TLS config should build");
+    }
+
+    #[test]
+    fn tls_config_builds_with_custom_ca_cert() {
+        let cert = CertificateDer::from_pem_slice(CAPELLA_CERT.as_bytes()).unwrap();
+        TlsOptions::new()
+            .add_ca_certificate(cert)
+            .try_into_tls_config(&test_auth())
+            .expect("custom CA TLS config should build");
+    }
+
+    #[test]
+    fn tls_config_rejects_empty_ca_list() {
+        let mut opts = TlsOptions::new();
+        opts.ca_certificates = Some(Vec::new());
+        assert!(opts.try_into_tls_config(&test_auth()).is_err());
     }
 }
