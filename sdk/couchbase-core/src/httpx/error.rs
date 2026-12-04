@@ -68,6 +68,14 @@ impl Error {
         }
     }
 
+    pub(crate) fn new_response_not_received_error(msg: impl Into<String>) -> Self {
+        Self {
+            inner: Box::new(ErrorImpl {
+                kind: ErrorKind::ResponseNotReceived(msg.into()),
+            }),
+        }
+    }
+
     pub fn is_connect_error(&self) -> bool {
         matches!(self.inner.kind, ErrorKind::Connect { .. })
     }
@@ -95,7 +103,10 @@ pub enum ErrorKind {
     },
     Decoding(String),
     Message(String),
+    /// The request failed before any of it was written to the server.
     SendRequest(String),
+    ///  The request may have reached the server and been processed.
+    ResponseNotReceived(String),
 }
 
 impl Display for ErrorKind {
@@ -105,6 +116,7 @@ impl Display for ErrorKind {
             Self::Decoding(msg) => write!(f, "decoding error: {msg}"),
             Self::Message(msg) => write!(f, "{msg}"),
             Self::SendRequest(msg) => write!(f, "send request failed error: {msg}"),
+            Self::ResponseNotReceived(msg) => write!(f, "response not received error: {msg}"),
         }
     }
 }
@@ -116,6 +128,7 @@ impl MetricsName for Error {
             ErrorKind::Decoding(_) => "httpx.Decoding",
             ErrorKind::Message(_) => "httpx._OTHER",
             ErrorKind::SendRequest(_) => "httpx.SendRequest",
+            ErrorKind::ResponseNotReceived(_) => "httpx.ResponseNotReceived",
         }
     }
 }

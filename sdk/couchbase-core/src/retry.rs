@@ -75,8 +75,13 @@ pub enum RetryReason {
     QueryErrorRetryable,
     /// The search service is rejecting requests due to rate limiting.
     SearchTooManyRequests,
-    /// An HTTP request failed to send.
+    /// An HTTP request failed before any of it was written to the server.
     HttpSendRequestFailed,
+    /// An HTTP request failed without a response being received.
+    ///
+    /// The server may have already processed the request, so this reason only
+    /// permits retrying idempotent operations.
+    HttpResponseNotReceived,
     /// An HTTP connection failed to be established.
     HttpConnectFailed,
     /// The SDK is not yet ready to perform the operation.
@@ -147,6 +152,7 @@ impl Display for RetryReason {
             RetryReason::SearchTooManyRequests => write!(f, "SEARCH_TOO_MANY_REQUESTS"),
             RetryReason::NotReady => write!(f, "NOT_READY"),
             RetryReason::HttpSendRequestFailed => write!(f, "HTTP_SEND_REQUEST_FAILED"),
+            RetryReason::HttpResponseNotReceived => write!(f, "HTTP_RESPONSE_NOT_RECEIVED"),
             RetryReason::HttpConnectFailed => write!(f, "HTTP_CONNECT_FAILED"),
         }
     }
@@ -398,6 +404,9 @@ pub(crate) fn error_to_retry_reason(
                 httpx::error::ErrorKind::SendRequest(_) => {
                     return Some(RetryReason::HttpSendRequestFailed);
                 }
+                httpx::error::ErrorKind::ResponseNotReceived(_) => {
+                    return Some(RetryReason::HttpResponseNotReceived);
+                }
                 httpx::error::ErrorKind::Connect { .. } => {
                     return Some(RetryReason::HttpConnectFailed);
                 }
@@ -413,6 +422,9 @@ pub(crate) fn error_to_retry_reason(
                 httpx::error::ErrorKind::SendRequest(_) => {
                     return Some(RetryReason::HttpSendRequestFailed);
                 }
+                httpx::error::ErrorKind::ResponseNotReceived(_) => {
+                    return Some(RetryReason::HttpResponseNotReceived);
+                }
                 httpx::error::ErrorKind::Connect { .. } => {
                     return Some(RetryReason::HttpConnectFailed);
                 }
@@ -426,6 +438,9 @@ pub(crate) fn error_to_retry_reason(
                     httpx::error::ErrorKind::SendRequest(_) => {
                         return Some(RetryReason::HttpSendRequestFailed);
                     }
+                    httpx::error::ErrorKind::ResponseNotReceived(_) => {
+                        return Some(RetryReason::HttpResponseNotReceived);
+                    }
                     httpx::error::ErrorKind::Connect { .. } => {
                         return Some(RetryReason::HttpConnectFailed);
                     }
@@ -438,6 +453,9 @@ pub(crate) fn error_to_retry_reason(
                 match error.kind() {
                     httpx::error::ErrorKind::SendRequest(_) => {
                         return Some(RetryReason::HttpSendRequestFailed);
+                    }
+                    httpx::error::ErrorKind::ResponseNotReceived(_) => {
+                        return Some(RetryReason::HttpResponseNotReceived);
                     }
                     httpx::error::ErrorKind::Connect { .. } => {
                         return Some(RetryReason::HttpConnectFailed);
@@ -571,5 +589,20 @@ mod tests {
     #[test]
     fn test_query_error_retryable_does_not_always_retry() {
         assert!(!RetryReason::QueryErrorRetryable.always_retry());
+    }
+
+    #[test]
+    fn test_http_send_request_failed_allows_non_idempotent_retry() {
+        assert!(RetryReason::HttpSendRequestFailed.allows_non_idempotent_retry());
+    }
+
+    #[test]
+    fn test_http_response_not_received_disallows_non_idempotent_retry() {
+        assert!(!RetryReason::HttpResponseNotReceived.allows_non_idempotent_retry());
+    }
+
+    #[test]
+    fn test_http_connect_failed_allows_non_idempotent_retry() {
+        assert!(RetryReason::HttpConnectFailed.allows_non_idempotent_retry());
     }
 }
