@@ -27,8 +27,8 @@ jobs:
         run: |
           cargo hack check --feature-powerset --no-dev-deps \
             --exclude-features internal \
-            --group-features rustls-tls,native-tls \
-            --at-least-one-of rustls-tls,native-tls \
+            --group-features rustls-tls,rustls-tls-no-roots,native-tls \
+            --at-least-one-of rustls-tls,rustls-tls-no-roots,native-tls \
             -p couchbase
       - name: Check minimal build (couchbase-connstr, no default features)
         run: cargo check --no-default-features -p couchbase-connstr
@@ -36,3 +36,5 @@ jobs:
         run: cargo check --no-default-features --features rustls-tls -p couchbase-core
       - name: Check minimal build (couchbase, rustls-tls only)
         run: cargo check --no-default-features --features rustls-tls -p couchbase
+      - name: Check minimal build (couchbase, rustls-tls-no-roots only)
+        run: cargo check --no-default-features --features rustls-tls-no-roots -p couchbase
