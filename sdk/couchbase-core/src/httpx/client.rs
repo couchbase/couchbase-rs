@@ -257,8 +257,10 @@ impl Client for ReqwestClient {
 
                 if err.is_connect() {
                     Err(Error::new_connect_error(err.to_string()))
-                } else if err.is_request() {
+                } else if is_request_not_sent(&err) {
                     Err(Error::new_request_error(err.to_string()))
+                } else if err.is_request() {
+                    Err(Error::new_response_not_received_error(err.to_string()))
                 } else {
                     Err(Error::new_message_error(err.to_string()))
                 }
@@ -267,8 +269,91 @@ impl Client for ReqwestClient {
     }
 }
 
+/// Returns `true` if the request is known to have never been written to the server.
+///
+/// hyper only reports a "canceled" error when its dispatcher hands back a request it
+/// never started writing (e.g. the connection closed while the request was still queued).
+/// hyper-util retries these itself on reused pooled connections, but surfaces them for
+/// fresh connections. Any other request error is ambiguous: the server may have already
+/// processed the request.
+fn is_request_not_sent(err: &reqwest::Error) -> bool {
+    let mut source = err.source();
+    while let Some(e) = source {
+        if let Some(hyper_err) = e.downcast_ref::<hyper::Error>() {
+            return hyper_err.is_canceled();
+        }
+        source = e.source();
+    }
+    false
+}
+
 impl Drop for ReqwestClient {
     fn drop(&mut self) {
         debug!("Dropping HTTP Client {}", &self.client_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_request_not_sent, Client, ClientConfig, ReqwestClient};
+    use crate::httpx::error::ErrorKind;
+    use crate::httpx::request::Request;
+    use bytes::Bytes;
+    use std::net::SocketAddr;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    /// Accepts one connection, reads the request, then closes without responding: the server
+    /// could have processed it.
+    async fn spawn_read_then_drop_server() -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            drop(sock);
+        });
+
+        (addr, server)
+    }
+
+    #[tokio::test]
+    async fn execute_classifies_request_written_then_connection_dropped_as_response_not_received() {
+        let (addr, server) = spawn_read_then_drop_server().await;
+
+        let client = ReqwestClient::new(ClientConfig::new()).unwrap();
+        let err = client
+            .execute(
+                Request::new(http::Method::POST, format!("http://{addr}/"))
+                    .body(Bytes::from_static(b"payload")),
+            )
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert!(
+            matches!(err.kind(), ErrorKind::ResponseNotReceived(_)),
+            "expected ResponseNotReceived, got {:?}",
+            err.kind()
+        );
+    }
+
+    #[tokio::test]
+    async fn request_written_then_connection_dropped_is_not_classified_as_not_sent() {
+        let (addr, server) = spawn_read_then_drop_server().await;
+
+        let err = reqwest::Client::new()
+            .post(format!("http://{addr}/"))
+            .body("payload")
+            .send()
+            .await
+            .unwrap_err();
+        server.await.unwrap();
+
+        assert!(err.is_request());
+        assert!(!is_request_not_sent(&err));
     }
 }

@@ -118,7 +118,7 @@ impl<C: Client> MgmtComponent<C> {
         &self,
         opts: &GetCollectionManifestOptions<'_>,
     ) -> error::Result<CollectionManifest> {
-        let retry_info = RetryRequest::new("get_collection_manifest", false);
+        let retry_info = RetryRequest::new("get_collection_manifest", true);
 
         let copts = opts.into();
 
@@ -388,7 +388,7 @@ impl<C: Client> MgmtComponent<C> {
         &self,
         opts: &GetAllBucketsOptions<'_>,
     ) -> error::Result<Vec<BucketDef>> {
-        let retry_info = RetryRequest::new("get_all_buckets", false);
+        let retry_info = RetryRequest::new("get_all_buckets", true);
 
         let copts = opts.into();
 
@@ -425,7 +425,7 @@ impl<C: Client> MgmtComponent<C> {
     }
 
     pub async fn get_bucket(&self, opts: &GetBucketOptions<'_>) -> error::Result<BucketDef> {
-        let retry_info = RetryRequest::new("get_bucket", false);
+        let retry_info = RetryRequest::new("get_bucket", true);
 
         let copts = opts.into();
 
@@ -661,7 +661,7 @@ impl<C: Client> MgmtComponent<C> {
     }
 
     pub async fn get_user(&self, opts: &GetUserOptions<'_>) -> error::Result<UserAndMetadata> {
-        let retry_info = RetryRequest::new("get_user", false);
+        let retry_info = RetryRequest::new("get_user", true);
         let copts = opts.into();
 
         orchestrate_retries(
@@ -700,7 +700,7 @@ impl<C: Client> MgmtComponent<C> {
         &self,
         opts: &GetAllUsersOptions<'_>,
     ) -> error::Result<Vec<UserAndMetadata>> {
-        let retry_info = RetryRequest::new("get_all_users", false);
+        let retry_info = RetryRequest::new("get_all_users", true);
         let copts = opts.into();
 
         orchestrate_retries(
@@ -811,7 +811,7 @@ impl<C: Client> MgmtComponent<C> {
         &self,
         opts: &GetRolesOptions<'_>,
     ) -> error::Result<Vec<RoleAndDescription>> {
-        let retry_info = RetryRequest::new("get_roles", false);
+        let retry_info = RetryRequest::new("get_roles", true);
         let copts = opts.into();
 
         orchestrate_retries(
@@ -847,7 +847,7 @@ impl<C: Client> MgmtComponent<C> {
     }
 
     pub async fn get_group(&self, opts: &GetGroupOptions<'_>) -> error::Result<Group> {
-        let retry_info = RetryRequest::new("get_group", false);
+        let retry_info = RetryRequest::new("get_group", true);
         let copts = opts.into();
 
         orchestrate_retries(
@@ -886,7 +886,7 @@ impl<C: Client> MgmtComponent<C> {
         &self,
         opts: &GetAllGroupsOptions<'_>,
     ) -> error::Result<Vec<Group>> {
-        let retry_info = RetryRequest::new("get_all_groups", false);
+        let retry_info = RetryRequest::new("get_all_groups", true);
         let copts = opts.into();
 
         orchestrate_retries(
@@ -1084,7 +1084,7 @@ impl<C: Client> MgmtComponent<C> {
         &self,
         opts: &GetFullClusterConfigOptions<'_>,
     ) -> error::Result<FullClusterConfig> {
-        let retry_info = RetryRequest::new("get_full_cluster_config", false);
+        let retry_info = RetryRequest::new("get_full_cluster_config", true);
         let copts = opts.into();
 
         orchestrate_retries(
@@ -1123,7 +1123,7 @@ impl<C: Client> MgmtComponent<C> {
         &self,
         opts: &GetFullBucketConfigOptions<'_>,
     ) -> error::Result<FullBucketConfig> {
-        let retry_info = RetryRequest::new("get_full_bucket_config", false);
+        let retry_info = RetryRequest::new("get_full_bucket_config", true);
         let copts = opts.into();
 
         orchestrate_retries(
@@ -1198,7 +1198,7 @@ impl<C: Client> MgmtComponent<C> {
     }
 
     pub async fn index_status(&self, opts: &IndexStatusOptions<'_>) -> error::Result<IndexStatus> {
-        let retry_info = RetryRequest::new("index_status", false);
+        let retry_info = RetryRequest::new("index_status", true);
         let copts = opts.into();
 
         orchestrate_retries(
@@ -1237,7 +1237,7 @@ impl<C: Client> MgmtComponent<C> {
         &self,
         opts: &GetAutoFailoverSettingsOptions<'_>,
     ) -> error::Result<AutoFailoverSettings> {
-        let retry_info = RetryRequest::new("get_auto_failover_settings", false);
+        let retry_info = RetryRequest::new("get_auto_failover_settings", true);
         let copts = opts.into();
 
         orchestrate_retries(
@@ -1276,7 +1276,7 @@ impl<C: Client> MgmtComponent<C> {
         &self,
         opts: &GetBucketStatsOptions<'_>,
     ) -> error::Result<Box<RawValue>> {
-        let retry_info = RetryRequest::new("get_bucket_stats", false);
+        let retry_info = RetryRequest::new("get_bucket_stats", true);
         let retry = opts.retry_strategy.clone();
         let copts = opts.into();
 
