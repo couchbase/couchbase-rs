@@ -25,6 +25,7 @@ crc32fast = "1.5"
 futures = "0.3.32"
 hmac = "0.12.1"
 http = "1.4"
+hyper = { version = "1.11", default-features = false }
 rand = "0.10.0"
 regex = "1.12"
 reqwest = { version = "0.13.4", features = ["json", "stream"], default-features = false }
