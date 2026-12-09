@@ -93,14 +93,15 @@ impl AgentComponentConfigs {
             let query_ep_id = format!("query{}", node.node_id);
             let search_ep_id = format!("search{}", node.node_id);
 
-            gcccp_node_ids.push(kv_ep_id.clone());
+            let use_for_kv = config.bucket.is_none() || node.has_data;
 
             if node.has_data {
                 kv_data_node_ids.push(Arc::from(kv_ep_id.as_str()));
             }
 
             if tls_config.is_some() {
-                if let Some(p) = node.ssl_ports.kv {
+                if let Some(p) = node.ssl_ports.kv.filter(|_| use_for_kv) {
+                    gcccp_node_ids.push(kv_ep_id.clone());
                     kv_data_hosts.insert(
                         kv_ep_id,
                         NetworkAndCanonicalAddress {
@@ -168,7 +169,8 @@ impl AgentComponentConfigs {
                     );
                 }
             } else {
-                if let Some(p) = node.non_ssl_ports.kv {
+                if let Some(p) = node.non_ssl_ports.kv.filter(|_| use_for_kv) {
+                    gcccp_node_ids.push(kv_ep_id.clone());
                     kv_data_hosts.insert(
                         kv_ep_id,
                         NetworkAndCanonicalAddress {
@@ -343,7 +345,118 @@ mod tests {
     use crate::cbconfig;
     use crate::componentconfigs::AgentComponentConfigs;
     use crate::configparser::ConfigParser;
+    use crate::parsedconfig::ParsedConfig;
     use std::collections::HashMap;
+
+    fn parse(config: &[u8]) -> ParsedConfig {
+        let config = cbconfig::parse::parse_terse_config(config, "10.0.0.1").unwrap();
+        ConfigParser::parse_terse_config(config, "10.0.0.1").unwrap()
+    }
+
+    fn gen(config: &ParsedConfig, bucket_name: Option<String>) -> AgentComponentConfigs {
+        AgentComponentConfigs::gen_from_config(
+            config,
+            "default",
+            None,
+            bucket_name,
+            Authenticator::PasswordAuthenticator(PasswordAuthenticator {
+                username: "user".to_string(),
+                password: "pass".to_string(),
+            }),
+        )
+    }
+
+    fn sorted<T: Ord>(mut v: Vec<T>) -> Vec<T> {
+        v.sort();
+        v
+    }
+
+    // Node 10.0.0.3 runs KV (it is in nodesExt with a kv port) but is not yet in the bucket's
+    // `nodes` list, as happens during rebalance-in. Node 10.0.0.4 runs query only.
+    const NODES_EXT: &str = r#"[
+        {"services": {"kv": 11210, "mgmt": 8091}, "hostname": "10.0.0.1"},
+        {"services": {"kv": 11210, "mgmt": 8091}, "hostname": "10.0.0.2"},
+        {"services": {"kv": 11210, "mgmt": 8091}, "hostname": "10.0.0.3"},
+        {"services": {"n1ql": 8093, "mgmt": 8091}, "hostname": "10.0.0.4"}
+    ]"#;
+
+    #[test]
+    fn bucket_config_only_creates_kv_targets_for_data_nodes() {
+        let config = format!(
+            r#"{{
+                "rev": 1,
+                "name": "default",
+                "nodeLocator": "vbucket",
+                "nodes": [
+                    {{"hostname": "10.0.0.1:8091", "ports": {{"direct": 11210}}}},
+                    {{"hostname": "10.0.0.2:8091", "ports": {{"direct": 11210}}}}
+                ],
+                "nodesExt": {NODES_EXT},
+                "vBucketServerMap": {{
+                    "hashAlgorithm": "CRC",
+                    "numReplicas": 1,
+                    "serverList": ["10.0.0.1:11210", "10.0.0.2:11210"],
+                    "vBucketMap": [[0, 1], [1, 0]]
+                }},
+                "clusterCapabilitiesVer": [],
+                "clusterCapabilities": {{}}
+            }}"#
+        );
+        let parsed = parse(config.as_bytes());
+        let configs = gen(&parsed, Some("default".to_string()));
+
+        let expected = vec![
+            "kvep-10.0.0.1-8091".to_string(),
+            "kvep-10.0.0.2-8091".to_string(),
+        ];
+        assert_eq!(
+            expected,
+            sorted(configs.kv_targets.keys().cloned().collect())
+        );
+        assert_eq!(
+            expected,
+            sorted(configs.config_manager_memd_config.endpoints.clone())
+        );
+        assert_eq!(
+            expected,
+            sorted(
+                configs
+                    .vbucket_routing_info
+                    .server_list
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            )
+        );
+    }
+
+    #[test]
+    fn cluster_config_creates_kv_targets_for_all_kv_nodes() {
+        let config = format!(
+            r#"{{
+                "rev": 1,
+                "nodesExt": {NODES_EXT},
+                "clusterCapabilitiesVer": [],
+                "clusterCapabilities": {{}}
+            }}"#
+        );
+        let parsed = parse(config.as_bytes());
+        let configs = gen(&parsed, None);
+
+        let expected = vec![
+            "kvep-10.0.0.1-8091".to_string(),
+            "kvep-10.0.0.2-8091".to_string(),
+            "kvep-10.0.0.3-8091".to_string(),
+        ];
+        assert_eq!(
+            expected,
+            sorted(configs.kv_targets.keys().cloned().collect())
+        );
+        assert_eq!(
+            expected,
+            sorted(configs.config_manager_memd_config.endpoints.clone())
+        );
+    }
 
     fn gen_query_node_uuids(network_type: &str) -> HashMap<String, String> {
         let config = br#"{
