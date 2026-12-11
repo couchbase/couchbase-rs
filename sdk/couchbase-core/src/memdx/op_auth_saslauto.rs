@@ -25,7 +25,7 @@ use crate::memdx::error::Result;
 use crate::memdx::op_auth_saslbyname::{
     OpSASLAuthByNameEncoder, OpsSASLAuthByName, SASLAuthByNameOptions,
 };
-use crate::memdx::pendingop::StandardPendingOp;
+use crate::memdx::pendingop::{run_op_future_with_deadline, StandardPendingOp};
 use crate::memdx::request::SASLListMechsRequest;
 use crate::memdx::response::SASLListMechsResponse;
 use tokio::time::Instant;
@@ -102,10 +102,12 @@ impl OpsSASLAuthAuto {
             ));
         }
 
-        let mut op = encoder
-            .sasl_list_mechs(dispatcher, SASLListMechsRequest {})
-            .await?;
-        let server_mechs = op.recv().await?.available_mechs;
+        let server_mechs = run_op_future_with_deadline(
+            deadline,
+            encoder.sasl_list_mechs(dispatcher, SASLListMechsRequest {}),
+        )
+        .await?
+        .available_mechs;
 
         // This unwrap is safe, we know it can't be None;
         let default_mech = opts.enabled_mechs.first().unwrap();
