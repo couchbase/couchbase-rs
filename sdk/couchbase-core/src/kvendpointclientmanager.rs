@@ -173,7 +173,8 @@ where
             return pool.get_client().await;
         }
 
-        Err(error::Error::new_message_error("invalid endpoint"))
+        // No KV endpoint at all: surfaced to users as ServiceNotAvailable(KV).
+        Err(error::ErrorKind::NoEndpointsAvailable.into())
     }
 
     async fn get_endpoint_client(&self, endpoint: &str) -> error::Result<Arc<K>> {
@@ -182,7 +183,8 @@ where
         let pool = match state.client_pools.get(endpoint) {
             Some(p) => p,
             None => {
-                return Err(error::Error::new_message_error("invalid endpoint"));
+                // The routed node has no KV connection pool (yet, or any more).
+                return Err(error::ErrorKind::NoEndpointsAvailable.into());
             }
         };
 
@@ -350,5 +352,69 @@ where
             "Dropping StdKvEndpointClientManager {}",
             not_sensitive(&self.id)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authenticator::PasswordAuthenticator;
+    use crate::kvclient::StdKvClient;
+    use crate::kvclient_babysitter::StdKvClientBabysitter;
+    use crate::kvclientpool::StdKvClientPool;
+    use crate::memdx::client::Client;
+
+    type Manager = StdKvEndpointClientManager<
+        StdKvClientPool<StdKvClientBabysitter<StdKvClient<Client>>, StdKvClient<Client>>,
+        StdKvClient<Client>,
+    >;
+
+    async fn new_manager(endpoints: HashMap<String, KvTarget>) -> Manager {
+        Manager::new(KvEndpointClientManagerOptions {
+            id: "test".to_string(),
+            on_close_handler: Arc::new(|_| {}),
+            on_demand_connect: false,
+            num_pool_connections: 1,
+            connect_throttle_period: Duration::from_millis(10),
+            disable_decompression: false,
+            bootstrap_options: KvClientBootstrapOptions {
+                client_name: "test".to_string(),
+                disable_error_map: true,
+                disable_mutation_tokens: true,
+                disable_server_durations: true,
+                on_err_map_fetched: None,
+                tcp_keep_alive_time: Duration::from_secs(60),
+                auth_mechanisms: vec![],
+                connect_timeout: Duration::from_secs(5),
+            },
+            unsolicited_packet_tx: None,
+            orphan_handler: None,
+            tracing: Default::default(),
+            endpoints,
+            authenticator: Authenticator::PasswordAuthenticator(PasswordAuthenticator {
+                username: "user".to_string(),
+                password: "pass".to_string(),
+            }),
+            selected_bucket: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    fn is_no_endpoints<T>(res: error::Result<T>) -> bool {
+        match res {
+            Err(e) => matches!(e.kind(), error::ErrorKind::NoEndpointsAvailable),
+            Ok(_) => false,
+        }
+    }
+
+    #[tokio::test]
+    async fn no_kv_endpoint_is_no_endpoints_available() {
+        let manager = new_manager(HashMap::new()).await;
+
+        assert!(is_no_endpoints(manager.get_client().await));
+        assert!(is_no_endpoints(
+            manager.get_endpoint_client("not-in-config").await
+        ));
     }
 }

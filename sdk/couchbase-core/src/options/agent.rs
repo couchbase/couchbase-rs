@@ -275,6 +275,8 @@ pub struct KvConfig {
     pub enable_mutation_tokens: bool,
     pub enable_server_durations: bool,
     pub num_connections: usize,
+    /// Bounds a KV connection attempt, and also the TCP connect and TLS handshake of the
+    /// agent's HTTP client.
     pub connect_timeout: Duration,
     pub connect_throttle_timeout: Duration,
 }

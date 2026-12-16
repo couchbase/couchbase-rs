@@ -311,12 +311,15 @@ where
             id: client_id,
         };
 
+        // One deadline for the whole attempt: connecting, TLS and bootstrapping.
+        let deadline = Instant::now().add(opts.bootstrap_options.connect_timeout);
+
         let conn = if let Some(tls) = opts.address.tls_config {
             let conn = match TlsConnection::connect(
                 address.clone(),
                 tls,
                 ConnectOptions {
-                    deadline: Instant::now().add(opts.bootstrap_options.connect_timeout),
+                    deadline,
                     tcp_keep_alive_time: opts.bootstrap_options.tcp_keep_alive_time,
                 },
             )
@@ -334,7 +337,7 @@ where
             let conn = match TcpConnection::connect(
                 address.clone(),
                 ConnectOptions {
-                    deadline: Instant::now().add(opts.bootstrap_options.connect_timeout),
+                    deadline,
                     tcp_keep_alive_time: opts.bootstrap_options.tcp_keep_alive_time,
                 },
             )
@@ -415,7 +418,7 @@ where
                     get_error_map: bootstrap_get_error_map,
                     auth: bootstrap_auth,
                     select_bucket: bootstrap_select_bucket,
-                    deadline: Instant::now().add(Duration::from_secs(7)),
+                    deadline,
                     get_cluster_config: None,
                 })
                 .await
