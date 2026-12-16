@@ -19,11 +19,13 @@
 use crate::address::Address;
 use crate::auth_mechanism::AuthMechanism;
 use crate::authenticator::Authenticator;
-use crate::log_redaction::{metadata, system_data, user_data};
+use crate::client_ids::InstanceId;
+use crate::log_redaction::{metadata, system_data};
 use crate::memdx::dispatcher::OrphanResponseHandler;
 use crate::tls_config::TlsConfig;
 use std::fmt::{Debug, Display};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 #[non_exhaustive]
@@ -48,6 +50,11 @@ pub struct AgentOptions {
     /// [`log_redaction`](crate::log_redaction). Redaction is process-wide, so creating an agent
     /// with this set turns it on for every agent, and creating one without it never turns it off.
     pub log_redaction: bool,
+    /// Identifies the SDK instance in the KV HELLO connection ID (see
+    /// [`client_ids`](crate::client_ids)). Every agent of one instance shares it.
+    pub instance_id: InstanceId,
+    /// The agent manager's shutdown, which the agent's own follows.
+    pub(crate) sdk_shutdown: Option<CancellationToken>,
 }
 
 impl Debug for AgentOptions {
@@ -64,6 +71,7 @@ impl Debug for AgentOptions {
             .field("http_config", &self.http_config)
             .field("tcp_keep_alive_time", &self.tcp_keep_alive_time)
             .field("log_redaction", &self.log_redaction)
+            .field("instance_id", &self.instance_id)
             .finish()
     }
 }
@@ -84,6 +92,8 @@ impl AgentOptions {
             tcp_keep_alive_time: None,
             orphan_response_handler: None,
             log_redaction: false,
+            instance_id: InstanceId::new_random(),
+            sdk_shutdown: None,
         }
     }
 
@@ -144,6 +154,11 @@ impl AgentOptions {
 
     pub fn log_redaction(mut self, log_redaction: bool) -> Self {
         self.log_redaction = log_redaction;
+        self
+    }
+
+    pub fn instance_id(mut self, instance_id: InstanceId) -> Self {
+        self.instance_id = instance_id;
         self
     }
 
@@ -459,7 +474,7 @@ impl AgentOptions {
             &mut out,
             &system_data(&self.seed_config),
             &metadata(&self.bucket_name),
-            &user_data(&self.network),
+            &system_data(&self.network),
         );
         out
     }
@@ -483,7 +498,7 @@ impl AgentOptions {
 
         write!(
             out,
-            "{{ seed_config: {}, auth_mechanisms: {:?}, tls_config: {}, bucket_name: {:?}, network: {:?}, compression_config: {}, config_poller_config: {}, kv_config: {}, http_config: {}, tcp_keep_alive_time: {:?}, orphan_response_handler: {}, log_redaction: {} }}",
+            "{{ seed_config: {}, auth_mechanisms: {:?}, tls_config: {}, bucket_name: {:?}, network: {:?}, compression_config: {}, config_poller_config: {}, kv_config: {}, http_config: {}, tcp_keep_alive_time: {:?}, orphan_response_handler: {}, log_redaction: {}, instance_id: {} }}",
             seed_config,
             self.auth_mechanisms,
             tls_config,
@@ -496,6 +511,7 @@ impl AgentOptions {
             self.tcp_keep_alive_time,
             if self.orphan_response_handler.is_some() { "Some" } else { "None" },
             self.log_redaction,
+            self.instance_id,
         )
     }
 }
@@ -545,7 +561,7 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains(r#"network: <ud>Some("external")</ud>"#),
+            rendered.contains(r#"network: <sd>Some("external")</sd>"#),
             "{rendered}"
         );
         assert_eq!(rendered.matches("</").count(), 3, "{rendered}");

@@ -86,13 +86,22 @@ pub enum Format {
     Tsv,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[non_exhaustive]
 pub struct CredsJson {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) user: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) pass: String,
+}
+
+impl std::fmt::Debug for CredsJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredsJson")
+            .field("user", &self.user)
+            .field("pass", &crate::secret::Secret)
+            .finish()
+    }
 }
 
 impl CredsJson {

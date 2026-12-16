@@ -22,17 +22,19 @@ use crate::memdx::auth_mechanism::AuthMechanism;
 use crate::memdx::durability_level::DurabilityLevel;
 use crate::memdx::hello_feature::HelloFeature;
 use crate::memdx::subdoc::{LookupInOp, MutateInOp, SubdocDocFlag};
+use crate::secret::Secret;
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct HelloRequest {
-    pub(crate) client_name: Vec<u8>,
+    /// `{"a":"<user agent>","i":"<connection id>"}` (SDK-RFC 35). Empty sends no key.
+    pub(crate) key: Vec<u8>,
     pub(crate) requested_features: Vec<HelloFeature>,
 }
 
 impl HelloRequest {
-    pub fn new(client_name: Vec<u8>, requested_features: Vec<HelloFeature>) -> Self {
+    pub fn new(key: Vec<u8>, requested_features: Vec<HelloFeature>) -> Self {
         Self {
-            client_name,
+            key,
             requested_features,
         }
     }
@@ -94,10 +96,19 @@ impl<'a> GetCollectionIdRequest<'a> {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SASLAuthRequest {
     pub(crate) auth_mechanism: AuthMechanism,
     pub(crate) payload: Vec<u8>,
+}
+
+impl std::fmt::Debug for SASLAuthRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SASLAuthRequest")
+            .field("auth_mechanism", &self.auth_mechanism)
+            .field("payload", &Secret)
+            .finish()
+    }
 }
 
 impl SASLAuthRequest {
@@ -109,10 +120,19 @@ impl SASLAuthRequest {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SASLStepRequest {
     pub(crate) auth_mechanism: AuthMechanism,
     pub(crate) payload: Vec<u8>,
+}
+
+impl std::fmt::Debug for SASLStepRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SASLStepRequest")
+            .field("auth_mechanism", &self.auth_mechanism)
+            .field("payload", &Secret)
+            .finish()
+    }
 }
 
 impl SASLStepRequest {

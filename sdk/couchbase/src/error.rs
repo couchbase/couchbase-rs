@@ -923,8 +923,9 @@ impl From<&ServerErrorKind> for ErrorKind {
             ServerErrorKind::UnknownCollectionID => ErrorKind::CollectionNotFound,
             ServerErrorKind::NoBucket => ErrorKind::OtherFailure(value.to_string()),
             ServerErrorKind::UnknownBucketName => ErrorKind::BucketNotFound,
+            ServerErrorKind::BucketNotOnNode => ErrorKind::BucketNotFound,
             ServerErrorKind::Access => ErrorKind::AuthenticationFailure,
-            ServerErrorKind::Auth { .. } => ErrorKind::AuthenticationFailure,
+            ServerErrorKind::Auth => ErrorKind::AuthenticationFailure,
             ServerErrorKind::ConfigNotSet => ErrorKind::OtherFailure(value.to_string()),
             ServerErrorKind::UnknownScopeName => ErrorKind::ScopeNotFound,
             ServerErrorKind::UnknownCollectionName => ErrorKind::CollectionNotFound,
@@ -1413,6 +1414,14 @@ impl From<couchbase_connstr::error::Error> for Error {
 mod tests {
     use super::*;
 
+    #[test]
+    fn kv_auth_error_is_authentication_failure() {
+        assert!(matches!(
+            ErrorKind::from(&ServerErrorKind::Auth),
+            ErrorKind::AuthenticationFailure
+        ));
+    }
+
     fn from_memdx(kind: couchbase_core::memdx::error::ErrorKind) -> Error {
         let memdx = couchbase_core::memdx::error::Error::from(kind);
         Error::from(&couchbase_core::error::MemdxError::new(memdx))
@@ -1442,5 +1451,17 @@ mod tests {
             couchbase_core::error::ErrorKind::NoEndpointsAvailable,
         ));
         assert_eq!(err.kind(), &ErrorKind::ServiceNotAvailable(ServiceType::KV));
+    }
+
+    #[test]
+    fn select_bucket_errors_keep_their_public_kind() {
+        assert!(matches!(
+            ErrorKind::from(&ServerErrorKind::UnknownBucketName),
+            ErrorKind::BucketNotFound
+        ));
+        assert!(matches!(
+            ErrorKind::from(&ServerErrorKind::BucketNotOnNode),
+            ErrorKind::BucketNotFound
+        ));
     }
 }

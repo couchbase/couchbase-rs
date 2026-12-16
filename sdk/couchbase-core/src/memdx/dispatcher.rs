@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use crate::memdx::client::ResponseContext;
 use crate::memdx::connection::ConnectionType;
-use crate::memdx::error::Result;
+use crate::memdx::error::{Error, Result};
 use crate::memdx::packet::{RequestPacket, ResponsePacket};
 use crate::memdx::pendingop::ClientPendingOp;
 use crate::orphan_reporter::OrphanContext;
@@ -31,7 +31,23 @@ use tokio::sync::oneshot;
 pub type UnsolicitedPacketHandler =
     Arc<dyn Fn(ResponsePacket) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type OrphanResponseHandler = Arc<dyn Fn(ResponsePacket, OrphanContext) + Send + Sync>;
-pub type OnReadLoopCloseHandler = oneshot::Sender<()>;
+pub type OnReadLoopCloseHandler = oneshot::Sender<ReadLoopClosed>;
+
+#[derive(Clone, Debug)]
+pub enum ReadLoopCloseReason {
+    /// The SDK closed the connection.
+    Local,
+    /// End of stream.
+    RemoteClosed,
+    Error(Arc<Error>),
+}
+
+#[derive(Clone, Debug)]
+pub struct ReadLoopClosed {
+    pub reason: ReadLoopCloseReason,
+    /// Requests waiting on a response when the connection closed.
+    pub in_flight: usize,
+}
 
 pub struct DispatcherOptions {
     pub unsolicited_packet_handler: UnsolicitedPacketHandler,
@@ -51,4 +67,9 @@ pub trait Dispatcher: Send + Sync {
         response_context: Option<ResponseContext>,
     ) -> Result<ClientPendingOp>;
     async fn close(&self) -> Result<()>;
+
+    /// Why the read loop ended, once it has.
+    fn read_loop_close_reason(&self) -> Option<ReadLoopCloseReason> {
+        None
+    }
 }

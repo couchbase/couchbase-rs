@@ -80,43 +80,33 @@ where
         let fields: Vec<&[u8]> = input.split(|&b| b == b',').collect();
         if fields.len() != 3 {
             return Err(ScramError::new(format!(
-                "Expected 3 fields in first SCRAM server message, got {}: {:?}",
-                fields.len(),
-                input
+                "Expected 3 fields in first SCRAM server message, got {}",
+                fields.len()
             )));
         }
         if !fields[0].starts_with(b"r=") {
-            return Err(ScramError::new(format!(
-                "Server sent an invalid SCRAM nonce: {:?}",
-                fields[0]
-            )));
+            return Err(ScramError::new("Server sent an invalid SCRAM nonce"));
         }
         if !fields[1].starts_with(b"s=") {
-            return Err(ScramError::new(format!(
-                "Server sent an invalid SCRAM salt: {:?}",
-                fields[1]
-            )));
+            return Err(ScramError::new("Server sent an invalid SCRAM salt"));
         }
         if !fields[2].starts_with(b"i=") {
-            return Err(ScramError::new(format!(
-                "Server sent an invalid SCRAM iteration count: {:?}",
-                fields[2]
-            )));
+            return Err(ScramError::new(
+                "Server sent an invalid SCRAM iteration count",
+            ));
         }
 
         fields[0][2..].clone_into(&mut self.server_nonce);
         if !self.server_nonce.starts_with(&self.client_nonce) {
-            return Err(ScramError::new(format!(
-                "Server SCRAM nonce is not prefixed by client nonce: got {:?}, want {:?}+\"...\"",
-                self.server_nonce, self.client_nonce
-            )));
+            return Err(ScramError::new(
+                "Server SCRAM nonce is not prefixed by client nonce",
+            ));
         }
 
+        // The decode error is dropped, as it quotes a byte of the salt.
         let salt = general_purpose::STANDARD
             .decode(&fields[1][2..])
-            .map_err(|e| {
-                ScramError::with_source("cannot decode SCRAM salt sent by server", Box::new(e))
-            })?;
+            .map_err(|_| ScramError::new("cannot decode SCRAM salt sent by server"))?;
 
         let iter_count = str::from_utf8(&fields[2][2..])
             .map_err(|e| {
@@ -124,10 +114,7 @@ where
             })?
             .parse::<u32>()
             .map_err(|e| {
-                ScramError::with_source(
-                    "Server sent an invalid SCRAM iteration count}",
-                    Box::new(e),
-                )
+                ScramError::with_source("Server sent an invalid SCRAM iteration count", Box::new(e))
             })?;
         self.salt_password(&salt, iter_count)?;
 
@@ -151,20 +138,19 @@ where
         if ise {
             return Err(ScramError::new(format!(
                 "SCRAM authentication error: {}",
-                str::from_utf8(&fields[0][2..]).unwrap()
+                server_error_value(&fields[0][2..])
             )));
         } else if !isv {
-            return Err(ScramError::new(format!(
-                "Unsupported SCRAM final message from server: {input:?}"
-            )));
+            return Err(ScramError::new(
+                "Unsupported SCRAM final message from server",
+            ));
         }
 
         let server_signature = self.server_signature()?;
         if server_signature != fields[0][2..] {
-            return Err(ScramError::new(format!(
-                "cannot authenticate SCRAM server signature: {:?}",
-                &fields[0][2..]
-            )));
+            return Err(ScramError::new(
+                "cannot authenticate SCRAM server signature",
+            ));
         }
         Ok(())
     }
@@ -269,6 +255,25 @@ impl fmt::Display for ScramError {
 
 impl Error for ScramError {}
 
+/// The server-error value of a SCRAM final message, only if it is one RFC 5802 defines, so
+/// nothing else from the SASL payload can reach an error or a log.
+fn server_error_value(value: &[u8]) -> &str {
+    match value {
+        b"invalid-encoding" => "invalid-encoding",
+        b"extensions-not-supported" => "extensions-not-supported",
+        b"invalid-proof" => "invalid-proof",
+        b"channel-bindings-dont-match" => "channel-bindings-dont-match",
+        b"server-does-support-channel-binding" => "server-does-support-channel-binding",
+        b"channel-binding-not-supported" => "channel-binding-not-supported",
+        b"unsupported-channel-binding-type" => "unsupported-channel-binding-type",
+        b"unknown-user" => "unknown-user",
+        b"invalid-username-encoding" => "invalid-username-encoding",
+        b"no-resources" => "no-resources",
+        b"other-error" => "other-error",
+        _ => "<unrecognised>",
+    }
+}
+
 fn generate_nonce() -> Result<Vec<u8>, ScramError> {
     const NONCE_LEN: usize = 6;
     let mut buf = vec![0u8; NONCE_LEN];
@@ -283,4 +288,92 @@ fn generate_nonce() -> Result<Vec<u8>, ScramError> {
     target.truncate(bytes_written);
 
     Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hmac::Hmac;
+    use sha2::Sha512;
+
+    type TestClient = Client<Hmac<Sha512>, Sha512>;
+
+    const SECRET: &str = "S3CR3T-payload";
+
+    fn client() -> TestClient {
+        let mut client = TestClient::new(
+            "user".to_string(),
+            "password".to_string(),
+            b"clientnonce".to_vec(),
+        );
+        client.step1().unwrap();
+        client
+    }
+
+    fn assert_no_payload(err: ScramError) {
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(!rendered.contains("password"), "{rendered}");
+        assert!(!rendered.contains("clientnonce"), "{rendered}");
+    }
+
+    #[test]
+    fn step2_errors_do_not_contain_server_payload() {
+        let inputs = [
+            format!("r={SECRET}"),
+            format!("x={SECRET},s=c2FsdA==,i=4096"),
+            format!("r=clientnonce{SECRET},x={SECRET},i=4096"),
+            format!("r=clientnonce{SECRET},s=c2FsdA==,x={SECRET}"),
+            format!("r={SECRET},s=c2FsdA==,i=4096"),
+            format!("r=clientnonce{SECRET},s=%%{SECRET},i=4096"),
+            format!("r=clientnonce{SECRET},s=c2FsdA==,i={SECRET}"),
+        ];
+
+        for input in inputs {
+            let err = client()
+                .step2(input.as_bytes())
+                .expect_err("malformed server message should fail");
+            assert_no_payload(err);
+        }
+    }
+
+    #[test]
+    fn step3_errors_do_not_contain_server_payload() {
+        let inputs = [
+            format!("v={SECRET}"),
+            format!("x={SECRET}"),
+            format!("e={SECRET}"),
+        ];
+
+        for input in inputs {
+            let err = client()
+                .step3(input.as_bytes())
+                .expect_err("unexpected server final message should fail");
+            assert_no_payload(err);
+        }
+    }
+
+    #[test]
+    fn step3_keeps_the_server_error_name() {
+        let err = client().step3(b"e=invalid-proof").unwrap_err();
+        assert_eq!(err.to_string(), "SCRAM authentication error: invalid-proof");
+    }
+
+    #[test]
+    fn step3_hides_a_server_error_rfc_5802_does_not_define() {
+        let err = client().step3(b"e=hunter2-lowercase").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "SCRAM authentication error: <unrecognised>"
+        );
+    }
+
+    #[test]
+    fn step3_does_not_panic_on_invalid_utf8() {
+        let err = client().step3(b"e=\xff\xfe").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "SCRAM authentication error: <unrecognised>"
+        );
+    }
 }

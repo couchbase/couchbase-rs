@@ -272,6 +272,8 @@
 //! Note that the SDK does not typically use feature flags for API stability levels.
 //! Instead, unstable features are commented with **uncommitted** or **volatile**.
 
+#![forbid(unsafe_code)]
+
 extern crate core;
 
 /// The version of this SDK, as declared in its `Cargo.toml`.
@@ -304,6 +306,8 @@ pub mod scope;
 pub mod search;
 pub mod service_type;
 pub mod subdoc;
+#[cfg(test)]
+mod test_support;
 #[cfg(feature = "threshold-logging-tracer")]
 pub mod threshold_logging_tracer;
 mod tracing;

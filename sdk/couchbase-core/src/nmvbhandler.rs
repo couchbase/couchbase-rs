@@ -25,10 +25,12 @@ use tokio::sync::Mutex;
 pub(crate) trait NotMyVbucketConfigHandler: Send + Sync {
     // The config is passed unparsed, as $HOST must be substituted for the hostname of
     // the client that the config came from.
+    /// `source_node` is the `host:port` the config came from, when known.
     fn not_my_vbucket_config(
         &self,
         config: &[u8],
         source_hostname: &str,
+        source_node: Option<&str>,
     ) -> impl Future<Output = ()> + Send;
 }
 
@@ -37,6 +39,7 @@ pub(crate) trait ConfigUpdater: Send + Sync + Sized {
         &self,
         config: &[u8],
         source_hostname: &str,
+        source_node: Option<&str>,
     ) -> impl Future<Output = ()> + Send;
 }
 
@@ -64,10 +67,17 @@ impl<C> NotMyVbucketConfigHandler for StdNotMyVbucketConfigHandler<C>
 where
     C: ConfigUpdater,
 {
-    async fn not_my_vbucket_config(&self, config: &[u8], source_hostname: &str) {
+    async fn not_my_vbucket_config(
+        &self,
+        config: &[u8],
+        source_hostname: &str,
+        source_node: Option<&str>,
+    ) {
         if let Some(watcher) = self.watcher.lock().await.deref() {
             if let Some(watcher) = watcher.upgrade() {
-                watcher.apply_terse_config(config, source_hostname).await;
+                watcher
+                    .apply_terse_config(config, source_hostname, source_node)
+                    .await;
             }
         }
     }

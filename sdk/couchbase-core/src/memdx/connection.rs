@@ -29,6 +29,7 @@ use tokio::net::TcpStream;
 use tokio::time::{timeout_at, Instant};
 
 use crate::address::Address;
+use crate::connection_outcome::TlsInfo;
 #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
 use {
     tokio_rustls::rustls::pki_types::DnsName, tokio_rustls::rustls::pki_types::ServerName,
@@ -71,6 +72,13 @@ impl ConnectionType {
         match self {
             ConnectionType::Tcp(connection) => &connection.peer_addr,
             ConnectionType::Tls(connection) => &connection.peer_addr,
+        }
+    }
+
+    pub fn tls_info(&self) -> Option<&TlsInfo> {
+        match self {
+            ConnectionType::Tcp(_) => None,
+            ConnectionType::Tls(connection) => connection.tls_info.as_ref(),
         }
     }
 }
@@ -119,9 +127,9 @@ impl TcpConnection {
         Ok((tcp_socket, local_addr, peer_addr))
     }
 
-    pub async fn connect(addr: Address, opts: ConnectOptions) -> Result<TcpConnection> {
+    pub async fn connect(addr: Address, opts: &ConnectOptions) -> Result<TcpConnection> {
         let (stream, local_addr, peer_addr) =
-            TcpConnection::tcp_stream(addr.to_string().as_str(), &opts).await?;
+            TcpConnection::tcp_stream(addr.to_string().as_str(), opts).await?;
 
         Ok(TcpConnection {
             stream,
@@ -130,11 +138,11 @@ impl TcpConnection {
         })
     }
 
-    fn local_addr(&self) -> &SocketAddr {
+    pub fn local_addr(&self) -> &SocketAddr {
         &self.local_addr
     }
 
-    fn peer_addr(&self) -> &SocketAddr {
+    pub fn peer_addr(&self) -> &SocketAddr {
         &self.peer_addr
     }
 }
@@ -148,6 +156,7 @@ pub struct TlsConnection {
 
     local_addr: SocketAddr,
     peer_addr: SocketAddr,
+    tls_info: Option<TlsInfo>,
 }
 
 #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
@@ -157,14 +166,19 @@ impl Stream for tokio_rustls::client::TlsStream<TcpStream> {}
 impl Stream for tokio_native_tls::TlsStream<TcpStream> {}
 
 impl TlsConnection {
+    /// Runs the TLS handshake over a connected TCP connection.
     #[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
-    pub async fn connect(
+    pub async fn upgrade(
+        tcp: TcpConnection,
         addr: Address,
         tls_config: TlsConfig,
-        opts: ConnectOptions,
+        deadline: Instant,
     ) -> Result<TlsConnection> {
-        let (tcp_socket, local_addr, peer_addr) =
-            TcpConnection::tcp_stream(addr.to_string().as_str(), &opts).await?;
+        let TcpConnection {
+            stream: tcp_socket,
+            local_addr,
+            peer_addr,
+        } = tcp;
 
         let connector = TlsConnector::from(tls_config);
 
@@ -175,7 +189,7 @@ impl TlsConnection {
             )),
         };
 
-        let stream = timeout_at(opts.deadline, connector.connect(server_name, tcp_socket))
+        let stream = timeout_at(deadline, connector.connect(server_name, tcp_socket))
             .await
             .map_err(|e| {
                 Error::new_connection_failed_error(
@@ -190,47 +204,68 @@ impl TlsConnection {
                 )
             })?;
 
+        let session = stream.get_ref().1;
+        let tls_info = match (
+            session.protocol_version(),
+            session.negotiated_cipher_suite(),
+        ) {
+            (Some(version), Some(suite)) => Some(TlsInfo {
+                version: tls_version_name(version),
+                cipher_suite: suite
+                    .suite()
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{:?}", suite.suite())),
+            }),
+            _ => None,
+        };
+
         Ok(TlsConnection {
             stream,
             local_addr,
             peer_addr,
+            tls_info,
         })
     }
 
+    /// Runs the TLS handshake over a connected TCP connection.
     #[cfg(feature = "native-tls")]
-    pub async fn connect(
+    pub async fn upgrade(
+        tcp: TcpConnection,
         addr: Address,
         tls_config: TlsConfig,
-        opts: ConnectOptions,
+        deadline: Instant,
     ) -> Result<TlsConnection> {
-        let (tcp_socket, local_addr, peer_addr) =
-            TcpConnection::tcp_stream(addr.to_string().as_str(), &opts).await?;
+        let TcpConnection {
+            stream: tcp_socket,
+            local_addr,
+            peer_addr,
+        } = tcp;
 
         let tls_connector = tokio_native_tls::TlsConnector::from(tls_config);
 
         let remote_addr = addr.to_string();
-        let stream = timeout_at(
-            opts.deadline,
-            tls_connector.connect(&remote_addr, tcp_socket),
-        )
-        .await
-        .map_err(|e| {
-            Error::new_connection_failed_error(
-                "failed to upgrade tcp stream to tls within timeout",
-                Box::new(io::Error::new(io::ErrorKind::TimedOut, e)),
-            )
-        })?
-        .map_err(|e| {
-            Error::new_connection_failed_error(
-                "failed to upgrade tcp stream to tls",
-                Box::new(io::Error::other(e)),
-            )
-        })?;
+        let stream = timeout_at(deadline, tls_connector.connect(&remote_addr, tcp_socket))
+            .await
+            .map_err(|e| {
+                Error::new_connection_failed_error(
+                    "failed to upgrade tcp stream to tls within timeout",
+                    Box::new(io::Error::new(io::ErrorKind::TimedOut, e)),
+                )
+            })?
+            .map_err(|e| {
+                Error::new_connection_failed_error(
+                    "failed to upgrade tcp stream to tls",
+                    Box::new(io::Error::other(e)),
+                )
+            })?;
 
+        // native-tls has no API for the negotiated version or cipher suite.
         Ok(TlsConnection {
             stream,
             local_addr,
             peer_addr,
+            tls_info: None,
         })
     }
 
@@ -240,5 +275,16 @@ impl TlsConnection {
 
     fn peer_addr(&self) -> &SocketAddr {
         &self.peer_addr
+    }
+}
+
+/// `TLSv1.3` rather than rustls' `TLSv1_3`, matching the usual spelling.
+#[cfg(all(feature = "rustls-tls", not(feature = "native-tls")))]
+fn tls_version_name(version: tokio_rustls::rustls::ProtocolVersion) -> String {
+    use tokio_rustls::rustls::ProtocolVersion;
+    match version {
+        ProtocolVersion::TLSv1_2 => "TLSv1.2".to_string(),
+        ProtocolVersion::TLSv1_3 => "TLSv1.3".to_string(),
+        other => format!("{other:?}"),
     }
 }

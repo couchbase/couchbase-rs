@@ -18,8 +18,13 @@
 
 use std::collections::HashMap;
 
+use crate::cbconfig;
 use crate::cbconfig::{TerseConfig, TerseExtNodePorts, VBucketServerMap};
 use crate::clusterlabels::ClusterLabels;
+use crate::config_topology::{
+    log_unparsed_config, log_unusable_config, ConfigScope, ConfigSource, TopologySummary,
+    HOST_PLACEHOLDER,
+};
 use crate::error;
 use crate::error::{ErrorKind, Result};
 use crate::parsedconfig::{
@@ -27,6 +32,8 @@ use crate::parsedconfig::{
     ParsedConfigNode, ParsedConfigNodeAddresses, ParsedConfigNodePorts,
 };
 use crate::vbucketmap::VbucketMap;
+use bytes::Bytes;
+use std::sync::Arc;
 
 pub(crate) struct ConfigParser {}
 
@@ -136,19 +143,55 @@ impl ConfigParser {
             features,
             source_hostname: source_hostname.to_string(),
             cluster_labels,
+            ..ParsedConfig::default()
         })
     }
 
-    fn parse_config_hostname(hostname: &Option<String>, source_hostname: &str) -> String {
-        if let Some(hostname) = hostname {
-            if hostname.contains(':') && !hostname.starts_with('[') {
-                return format!("[{hostname}]");
+    /// Parses a config as received from `source`, keeping its raw bytes, source and topology
+    /// summary for logging, and logs it if it can't be parsed or used.
+    pub(crate) fn parse_received_config(
+        raw: &[u8],
+        source_hostname: &str,
+        source: ConfigSource,
+        scope: &ConfigScope,
+    ) -> Result<ParsedConfig> {
+        // Copied: a KV response's bytes share the connection's read buffer, which the config
+        // would otherwise pin while it is the latest.
+        let raw = Bytes::copy_from_slice(raw);
+        // $HOST is replaced by the name the config was fetched through, which varies by source:
+        // the summary undoes that, so the same config never shows a NODES change.
+        let host_placeholder = raw
+            .windows(HOST_PLACEHOLDER.len())
+            .any(|w| w == HOST_PLACEHOLDER.as_bytes())
+            .then_some(source_hostname);
+        let terse = match cbconfig::parse::parse_terse_config(&raw, source_hostname) {
+            Ok(terse) => terse,
+            Err(e) => {
+                log_unparsed_config(scope, &source, &raw, &e);
+                return Err(e);
             }
-
-            hostname.to_string()
-        } else {
-            source_hostname.to_string()
+        };
+        let topology = TopologySummary::new(&terse, host_placeholder);
+        match Self::parse_terse_config(terse, source_hostname) {
+            Ok(parsed) => Ok(ParsedConfig {
+                raw,
+                source: Some(source),
+                topology: Arc::new(topology),
+                ..parsed
+            }),
+            Err(e) => {
+                log_unusable_config(scope, &source, &raw, &e);
+                Err(e)
+            }
         }
+    }
+
+    fn parse_config_hostname(hostname: &Option<String>, source_hostname: &str) -> String {
+        let hostname = hostname.as_deref().unwrap_or(source_hostname);
+        if hostname.contains(':') && !hostname.starts_with('[') {
+            return format!("[{hostname}]");
+        }
+        hostname.to_string()
     }
 
     fn parse_config_hosts_into(
@@ -227,7 +270,7 @@ mod tests {
 
     #[test]
     fn parse_terse_config_brackets_ipv6_hostnames_once() {
-        let config = br#"{
+        let raw: &[u8] = br#"{
             "rev": 1,
             "nodesExt": [
                 {"services": {"kv": 11210}, "hostname": "$HOST"},
@@ -238,7 +281,7 @@ mod tests {
             "clusterCapabilities": {}
         }"#;
 
-        let config = cbconfig::parse::parse_terse_config(config, "[fd00::1]").unwrap();
+        let config = cbconfig::parse::parse_terse_config(raw, "[fd00::1]").unwrap();
         let parsed = ConfigParser::parse_terse_config(config, "[fd00::1]").unwrap();
 
         let hostnames: Vec<&str> = parsed
@@ -247,6 +290,16 @@ mod tests {
             .map(|node| node.addresses.hostname.as_str())
             .collect();
 
+        assert_eq!(vec!["[fd00::1]", "[fd00::1]", "[fd00::2]"], hostnames);
+
+        // KV bootstrap passes the seed's host unbracketed.
+        let config = cbconfig::parse::parse_terse_config(raw, "fd00::1").unwrap();
+        let parsed = ConfigParser::parse_terse_config(config, "fd00::1").unwrap();
+        let hostnames: Vec<&str> = parsed
+            .nodes
+            .iter()
+            .map(|node| node.addresses.hostname.as_str())
+            .collect();
         assert_eq!(vec!["[fd00::1]", "[fd00::1]", "[fd00::2]"], hostnames);
     }
 
@@ -302,5 +355,92 @@ mod tests {
         assert!(!parse(r#"{"n1ql": ["enhancedPreparedStatements"]}"#));
         assert!(!parse(r#"{"search": ["conversationalQuery"]}"#));
         assert!(!parse("{}"));
+    }
+
+    mod received {
+        use crate::config_topology::tests::bucket_config;
+        use crate::config_topology::{ConfigMechanism, ConfigScope, ConfigSource};
+        use crate::configparser::ConfigParser;
+        use crate::log_redaction::tests::ScopedLogRedaction;
+        use crate::test_support::{at_level, capture_logs};
+
+        fn source() -> ConfigSource {
+            ConfigSource::new("10.0.0.1:11210", ConfigMechanism::Poll)
+        }
+
+        #[test]
+        fn keeps_the_raw_config_source_and_topology() {
+            let raw = serde_json::to_vec(&bucket_config()).unwrap();
+            let parsed = ConfigParser::parse_received_config(
+                &raw,
+                "10.0.0.1",
+                source(),
+                &ConfigScope::default(),
+            )
+            .unwrap();
+
+            assert_eq!(parsed.raw, raw);
+            assert_ne!(parsed.raw.as_ptr(), raw.as_ptr());
+            assert_eq!(parsed.source, Some(source()));
+            assert_eq!(parsed.rev_id, 10);
+            assert_ne!(*parsed.topology, Default::default());
+        }
+
+        #[test]
+        fn a_config_that_cannot_be_parsed_is_a_warning() {
+            let _redaction = ScopedLogRedaction::new(false);
+            let scope = ConfigScope::new(Some("travel-sample".to_string()));
+            for raw in [
+                // Not JSON.
+                &b"{\"rev\":1,"[..],
+                // JSON, but not a config.
+                &b"{\"rev\":\"one\"}"[..],
+            ] {
+                let (result, lines) = capture_logs(|| {
+                    ConfigParser::parse_received_config(raw, "10.0.0.1", source(), &scope)
+                });
+                assert!(result.is_err());
+                let warn = at_level(&lines, "WARN");
+                assert_eq!(warn.len(), 1, "{lines:?}");
+                assert!(
+                    warn[0].contains(
+                        "Ignored config for bucket [travel-sample] from 10.0.0.1:11210 (poll), \
+                         as it could not be parsed ("
+                    ),
+                    "{}",
+                    warn[0]
+                );
+                // The config as received follows; the captured line ends at its first newline.
+                let first_line = std::str::from_utf8(raw).unwrap().lines().next().unwrap();
+                assert!(
+                    warn[0].ends_with(&format!("): {first_line}")),
+                    "{}",
+                    warn[0]
+                );
+            }
+        }
+
+        #[test]
+        fn a_config_that_cannot_be_used_yet_is_debug() {
+            let _redaction = ScopedLogRedaction::new(false);
+            let scope = ConfigScope::new(Some("travel-sample".to_string()));
+            // A bucket still warming up: its partition map is empty, on every poll until ready.
+            let raw = br#"{"rev":1,"name":"b","nodeLocator":"vbucket","nodesExt":[],"vBucketServerMap":{"hashAlgorithm":"CRC","numReplicas":0,"serverList":[],"vBucketMap":[]},"clusterCapabilitiesVer":[],"clusterCapabilities":{}}"#;
+            let (result, lines) = capture_logs(|| {
+                ConfigParser::parse_received_config(raw, "10.0.0.1", source(), &scope)
+            });
+            assert!(result.is_err());
+            assert!(at_level(&lines, "WARN").is_empty(), "{lines:?}");
+            let debug = at_level(&lines, "DEBUG");
+            assert_eq!(debug.len(), 1, "{lines:?}");
+            assert!(
+                debug[0].starts_with(
+                    "DEBUG Ignored config for bucket [travel-sample] from 10.0.0.1:11210 (poll), \
+                     as it cannot be used ("
+                ),
+                "{}",
+                debug[0]
+            );
+        }
     }
 }

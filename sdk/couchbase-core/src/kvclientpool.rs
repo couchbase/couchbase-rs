@@ -28,10 +28,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::authenticator::Authenticator;
+use crate::connection_outcome::CloseReason;
 use crate::connection_state::ConnectionState;
 use crate::error;
 use crate::error::Result;
 use crate::error::{Error, ErrorKind};
+use crate::kv_connection_log::OpenReason;
 use crate::kvclient::{
     KvClient, KvClientBootstrapOptions, KvClientOptions, OnErrMapFetchedHandler,
     OnKvClientCloseHandler, UnsolicitedPacketSender,
@@ -51,7 +53,7 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 use tokio::sync::{broadcast, Mutex, MutexGuard, Notify};
 use tokio::time::{sleep, Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 use urlencoding::decode_binary;
 use uuid::Uuid;
 
@@ -69,7 +71,7 @@ pub(crate) trait KvClientPool: Send + Sync {
     fn update_auth(&self, authenticator: Authenticator) -> impl Future<Output = ()> + Send;
     fn update_target(&self, target: KvTarget) -> impl Future<Output = ()> + Send;
     // async fn update_selected_bucket(&self, bucket_name: String);
-    fn close(&self) -> impl Future<Output = Result<()>> + Send;
+    fn close(&self, reason: CloseReason) -> impl Future<Output = Result<()>> + Send;
 }
 
 pub(crate) struct KvClientPoolOptions {
@@ -88,6 +90,9 @@ pub(crate) struct KvClientPoolOptions {
     pub unsolicited_packet_tx: Option<UnsolicitedPacketSender>,
     pub orphan_handler: Option<OrphanResponseHandler>,
     pub tracing: Arc<TracingComponent>,
+    pub open_reason: OpenReason,
+    /// See `ConnectionLogContext::sdk_shutdown`.
+    pub sdk_shutdown: CancellationToken,
 }
 
 struct KvClientPoolFastMap<K> {
@@ -137,7 +142,7 @@ where
 
     async fn new(opts: KvClientPoolOptions) -> Self {
         let id = opts.id;
-        info!(
+        debug!(
             "Creating new client pool {} for {}",
             not_sensitive(&id),
             system_data(&opts.target.address)
@@ -156,7 +161,7 @@ where
             let mut babysitters_guard = babysitters.lock().await;
             for idx in 0..opts.num_connections {
                 let babysitter_id = Uuid::new_v4().to_string();
-                info!(
+                debug!(
                     "Client pool {} creating babysitter {} (idx={})",
                     not_sensitive(&id),
                     &babysitter_id,
@@ -177,6 +182,8 @@ where
                     auth: opts.auth.clone(),
                     selected_bucket: opts.selected_bucket.clone(),
                     tracing: opts.tracing.clone(),
+                    open_reason: opts.open_reason,
+                    sdk_shutdown: opts.sdk_shutdown.clone(),
                 });
 
                 babysitters_guard.insert(
@@ -311,8 +318,8 @@ where
         }
     }
 
-    async fn close(&self) -> Result<()> {
-        info!("Closing pool {}", not_sensitive(&self.id));
+    async fn close(&self, reason: CloseReason) -> Result<()> {
+        debug!("Closing pool {}", not_sensitive(&self.id));
 
         self.shutdown_token.cancel();
 
@@ -321,7 +328,7 @@ where
 
         let mut babysitters = self.babysitters.lock().await;
         for babysitter_entry in babysitters.drain(..) {
-            if let Err(e) = babysitter_entry.babysitter.close().await {
+            if let Err(e) = babysitter_entry.babysitter.close(reason.clone()).await {
                 debug!("Failed to close babysitter: {:?}", user_data(&e));
             }
         }
@@ -356,6 +363,6 @@ where
 {
     fn drop(&mut self) {
         self.shutdown_token.cancel();
-        info!("Dropping StdKvClientPool {}", not_sensitive(&self.id),);
+        debug!("Dropping StdKvClientPool {}", not_sensitive(&self.id),);
     }
 }

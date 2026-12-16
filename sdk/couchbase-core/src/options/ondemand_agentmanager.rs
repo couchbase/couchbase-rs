@@ -18,6 +18,7 @@
 
 use crate::auth_mechanism::AuthMechanism;
 use crate::authenticator::Authenticator;
+use crate::client_ids::InstanceId;
 use crate::memdx::dispatcher::OrphanResponseHandler;
 use crate::options::agent::{
     AgentOptions, CompressionConfig, ConfigPollerConfig, HttpConfig, KvConfig, SeedConfig,
@@ -45,6 +46,9 @@ pub struct OnDemandAgentManagerOptions {
     /// [`log_redaction`](crate::log_redaction). Redaction is process-wide, so creating an agent
     /// with this set turns it on for every agent, and creating one without it never turns it off.
     pub log_redaction: bool,
+    /// Identifies the SDK instance in the KV HELLO connection ID (see
+    /// [`client_ids`](crate::client_ids)). Every agent of one instance shares it.
+    pub instance_id: InstanceId,
 }
 
 impl OnDemandAgentManagerOptions {
@@ -62,6 +66,7 @@ impl OnDemandAgentManagerOptions {
             tcp_keep_alive_time: None,
             orphan_response_handler: None,
             log_redaction: false,
+            instance_id: InstanceId::new_random(),
         }
     }
 
@@ -127,6 +132,11 @@ impl OnDemandAgentManagerOptions {
         self.log_redaction = log_redaction;
         self
     }
+
+    pub fn instance_id(mut self, instance_id: InstanceId) -> Self {
+        self.instance_id = instance_id;
+        self
+    }
 }
 
 impl From<OnDemandAgentManagerOptions> for AgentOptions {
@@ -145,6 +155,8 @@ impl From<OnDemandAgentManagerOptions> for AgentOptions {
             tcp_keep_alive_time: opts.tcp_keep_alive_time,
             orphan_response_handler: opts.orphan_response_handler,
             log_redaction: opts.log_redaction,
+            instance_id: opts.instance_id,
+            sdk_shutdown: None,
         }
     }
 }
@@ -164,6 +176,7 @@ impl From<AgentOptions> for OnDemandAgentManagerOptions {
             tcp_keep_alive_time: opts.tcp_keep_alive_time,
             orphan_response_handler: opts.orphan_response_handler,
             log_redaction: opts.log_redaction,
+            instance_id: opts.instance_id,
         }
     }
 }

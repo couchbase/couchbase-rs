@@ -25,11 +25,12 @@
 use crate::authenticator::Authenticator;
 use crate::capella_ca::CAPELLA_CERT;
 use crate::error;
+use couchbase_core::log_redaction::user_data;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[cfg(feature = "native-tls")]
 use tokio_native_tls::native_tls::Identity;
@@ -672,6 +673,12 @@ impl TlsOptions {
                 builder
                     .with_client_auth_cert(clone.cert_chain, clone.private_key)
                     .map_err(|e| {
+                        // rustls's error never contains the key itself, but its text isn't ours.
+                        warn!(
+                            "Failed to load the client certificate, so no connection can be \
+                             made with it: {}",
+                            user_data(&e)
+                        );
                         error::Error::other_failure(format!(
                             "failed to setup client auth cert: {e}"
                         ))
@@ -722,17 +729,26 @@ impl TlsOptions {
             }
         }
 
-        match auth {
+        let client_certificate = match auth {
             Authenticator::CertificateAuthenticator(a) => {
                 builder.identity(a.identity.clone());
+                true
             }
-            Authenticator::PasswordAuthenticator(_) => {}
-            Authenticator::JwtAuthenticator(_) => {}
+            Authenticator::PasswordAuthenticator(_) | Authenticator::JwtAuthenticator(_) => false,
         };
 
-        builder
-            .build()
-            .map_err(|e| error::Error::other_failure(format!("failed to build client config: {e}")))
+        builder.build().map_err(|e| {
+            // The error may not be about the certificate, never contains the key, and comes from
+            // the platform's TLS library.
+            if client_certificate {
+                warn!(
+                    "Failed to set up TLS, with a client certificate configured, so no \
+                     connection can be made: {}",
+                    user_data(&e)
+                );
+            }
+            error::Error::other_failure(format!("failed to build client config: {e}"))
+        })
     }
 }
 
@@ -904,5 +920,52 @@ mod tests {
         let mut opts = TlsOptions::new();
         opts.ca_certificates = Some(Vec::new());
         assert!(opts.try_into_tls_config(&test_auth()).is_err());
+    }
+
+    #[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
+    #[test]
+    fn client_certificate_setup_failure_warns() {
+        use crate::authenticator::CertificateAuthenticator;
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        // Not a key, so rustls cannot load it.
+        let key_bytes = b"NOT-A-PRIVATE-KEY-S3CR3T".to_vec();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes));
+        let auth: Authenticator = CertificateAuthenticator::new(vec![], key).into();
+
+        let (result, lines) = crate::test_support::capture_logs(|| {
+            TlsOptions::new()
+                .danger_accept_invalid_certs(true)
+                .try_into_tls_config(&auth)
+        });
+        let error = result.expect_err("the key cannot be loaded");
+        assert!(error.to_string().contains("client auth cert"), "{error}");
+
+        let warn_lines = crate::test_support::at_level(&lines, "WARN");
+        assert_eq!(warn_lines.len(), 1, "{lines:?}");
+        assert!(
+            warn_lines[0].starts_with(
+                "WARN Failed to load the client certificate, so no connection can be made \
+                 with it: "
+            ),
+            "{warn_lines:?}"
+        );
+        let output = lines.join("\n");
+        assert!(!output.contains("S3CR3T"), "{output}");
+    }
+
+    #[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
+    #[test]
+    fn no_client_certificate_warning_without_a_certificate() {
+        let (result, lines) = crate::test_support::capture_logs(|| {
+            TlsOptions::new()
+                .danger_accept_invalid_certs(true)
+                .try_into_tls_config(&test_auth())
+        });
+        assert!(result.is_ok());
+        assert!(
+            crate::test_support::at_level(&lines, "WARN").is_empty(),
+            "{lines:?}"
+        );
     }
 }

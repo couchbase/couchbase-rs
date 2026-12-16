@@ -37,6 +37,7 @@ use crate::options::agent::{
 };
 use crate::options::ondemand_agentmanager::OnDemandAgentManagerOptions;
 use crate::tls_config::TlsConfig;
+use tokio_util::sync::CancellationToken;
 
 pub struct OnDemandAgentManager {
     opts: OnDemandAgentManagerOptions,
@@ -45,11 +46,34 @@ pub struct OnDemandAgentManager {
     fast_map: ArcSwap<HashMap<String, Weak<Agent>>>,
     slow_map: Mutex<HashMap<String, Arc<Agent>>>,
     notif_map: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Cancelled on drop. Every agent's shutdown follows it, even one an operation still holds.
+    sdk_shutdown: CancellationToken,
+}
+
+fn cluster_agent_options(
+    opts: &OnDemandAgentManagerOptions,
+    sdk_shutdown: &CancellationToken,
+) -> AgentOptions {
+    let mut agent_opts: AgentOptions = opts.clone().into();
+    agent_opts.sdk_shutdown = Some(sdk_shutdown.clone());
+    agent_opts
+}
+
+fn bucket_agent_options(
+    opts: &OnDemandAgentManagerOptions,
+    sdk_shutdown: &CancellationToken,
+    bucket_name: &str,
+) -> AgentOptions {
+    let mut opts = cluster_agent_options(opts, sdk_shutdown);
+    opts.bucket_name = Some(bucket_name.to_string());
+    opts
 }
 
 impl OnDemandAgentManager {
     pub async fn new(opts: OnDemandAgentManagerOptions) -> error::Result<Self> {
-        let cluster_agent = Arc::new(Agent::new(opts.clone().into()).await?);
+        let sdk_shutdown = CancellationToken::new();
+        let cluster_agent =
+            Arc::new(Agent::new(cluster_agent_options(&opts, &sdk_shutdown)).await?);
 
         Ok(Self {
             opts,
@@ -57,6 +81,7 @@ impl OnDemandAgentManager {
             fast_map: Default::default(),
             slow_map: Default::default(),
             notif_map: Default::default(),
+            sdk_shutdown,
         })
     }
 
@@ -136,8 +161,7 @@ impl OnDemandAgentManager {
             notif
         };
 
-        let mut opts: AgentOptions = self.opts.clone().into();
-        opts.bucket_name = Some(bucket_name.clone());
+        let opts = bucket_agent_options(&self.opts, &self.sdk_shutdown, &bucket_name);
 
         let agent = Arc::new(Agent::new(opts).await?);
 
@@ -158,6 +182,8 @@ impl OnDemandAgentManager {
 
 impl Drop for OnDemandAgentManager {
     fn drop(&mut self) {
+        // Before any agent or connection is dropped.
+        self.sdk_shutdown.cancel();
         info!("Dropping OnDemandAgentManager");
     }
 }

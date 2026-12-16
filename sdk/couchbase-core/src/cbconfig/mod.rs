@@ -18,7 +18,7 @@
 
 pub mod parse;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,9 @@ pub struct VBucketServerMap {
     pub server_list: Vec<String>,
     #[serde(alias = "vBucketMap")]
     pub vbucket_map: Vec<Vec<i16>>,
+    /// Present only during a rebalance. Never decoded, so an unexpected shape can't fail parsing.
+    #[serde(alias = "vBucketMapForward", default, skip_serializing)]
+    pub vbucket_map_forward: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -40,7 +43,7 @@ pub struct ConfigDDocs {
     pub uri: String,
 }
 
-#[derive(Deserialize, Serialize, Debug, Default, Clone)]
+#[derive(Deserialize, Serialize, Debug, Default, Clone, PartialEq, Eq)]
 pub struct TerseExtNodePorts {
     #[serde(alias = "kv")]
     pub kv: Option<u16>,
@@ -79,9 +82,31 @@ pub struct TerseExtNodePorts {
     pub gsi_ssl: Option<u16>,
     #[serde(alias = "backupAPIHTTPS")]
     pub backup_ssl: Option<u16>,
+
+    /// Services the SDK has no field for, so a node gaining or losing one is a `NODES` change.
+    #[serde(flatten)]
+    pub other: BTreeMap<String, OtherServiceValue>,
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+/// An unknown service's value as JSON text (usually a port), so it can be compared.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OtherServiceValue(pub String);
+
+impl<'de> Deserialize<'de> for OtherServiceValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde_json::Value::deserialize(deserializer).map(|v| Self(v.to_string()))
+    }
+}
+
+impl Serialize for OtherServiceValue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serde_json::from_str::<serde_json::Value>(&self.0)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct TerseExtNodeAltAddresses {
     #[serde(alias = "ports")]
     pub ports: TerseExtNodePorts,
@@ -119,6 +144,8 @@ pub struct TerseNodeExtConfig {
     pub alternate_addresses: HashMap<String, TerseExtNodeAltAddresses>,
     #[serde(alias = "nodeUUID", default)]
     pub node_uuid: Option<String>,
+    #[serde(alias = "serverGroup", default)]
+    pub server_group: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -131,6 +158,8 @@ pub struct TerseConfig {
     pub name: Option<String>,
     #[serde(alias = "nodeLocator")]
     pub node_locator: Option<String>,
+    #[serde(alias = "bucketType", default)]
+    pub bucket_type: Option<String>,
     #[serde(alias = "uuid")]
     pub uuid: Option<String>,
     #[serde(alias = "uri")]

@@ -17,8 +17,11 @@
  */
 
 use crate::authenticator::Authenticator;
+use crate::connection_outcome::CloseReason;
+use crate::credential_identity::CredentialIdentity;
+use crate::error::Error;
 use crate::error::MemdxError;
-use crate::kvclient::{KvClient, StdKvClient};
+use crate::kvclient::{reauth_failed, KvClient, StdKvClient};
 use crate::log_redaction::not_sensitive;
 use crate::memdx;
 use crate::memdx::dispatcher::Dispatcher;
@@ -26,7 +29,9 @@ use crate::memdx::hello_feature::HelloFeature;
 use crate::memdx::op_auth_saslauto::Credentials;
 use crate::memdx::op_auth_saslbyname::{OpsSASLAuthByName, SASLAuthByNameOptions};
 use crate::memdx::op_auth_sasloauthbearer::{OpsSASLOAuthBearer, SASLOAuthBearerOptions};
-use crate::memdx::op_bootstrap::{BootstrapOptions, OpBootstrap, OpBootstrapEncoder};
+use crate::memdx::op_bootstrap::{
+    BootstrapError, BootstrapOptions, OpBootstrap, OpBootstrapEncoder,
+};
 use crate::memdx::ops_core::OpsCore;
 use crate::memdx::ops_crud::OpsCrud;
 use crate::memdx::ops_util::OpsUtil;
@@ -122,7 +127,7 @@ pub(crate) trait KvClientOps: Sized + Send + Sync {
     fn reconfigure_authenticator(
         &self,
         req: ReconfigureAuthenticatorRequest,
-    ) -> impl Future<Output = KvResult<()>> + Send;
+    ) -> impl Future<Output = crate::error::Result<()>> + Send;
 }
 
 impl<D> KvClientOps for StdKvClient<D>
@@ -413,16 +418,19 @@ where
     async fn reconfigure_authenticator(
         &self,
         req: ReconfigureAuthenticatorRequest,
-    ) -> KvResult<()> {
+    ) -> crate::error::Result<()> {
         let token = match req.credentials {
             Credentials::UserPass { .. } => {
                 unreachable!("UserPass should not be used with reconfigure_authenticator")
             }
             Credentials::JwtToken(token) => token,
         };
+        let identity = CredentialIdentity::jwt(&token);
 
+        // Held until a failure is recorded as the close reason, see `reauth_lock`.
+        let _reauth = self.reauth_lock.lock().await;
         self.update_last_activity();
-        OpsSASLOAuthBearer {}
+        let result = OpsSASLOAuthBearer {}
             .sasl_auth_oauth_bearer(
                 &OpsCore {},
                 self.client(),
@@ -431,10 +439,16 @@ where
                     deadline: Instant::now().add(Duration::from_millis(2500)),
                 },
             )
-            .await
-            .map_err(MemdxError::new)?;
+            .await;
 
-        Ok(())
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let error = Error::new_contextual_memdx_error(MemdxError::new(e));
+                self.record_close_reason(reauth_failed(identity, error.clone()));
+                Err(error)
+            }
+        }
     }
 }
 
@@ -454,7 +468,7 @@ where
                 BeginDispatchFields::new(
                     (&self.remote_ip_str, &self.remote_port_str),
                     (&self.canonical_addr().host, &self.canonical_port_str),
-                    Some(&self.id),
+                    Some(&self.connection_id),
                 ),
                 op_fn(req),
                 |res| match res {
@@ -484,9 +498,9 @@ where
                 if let memdx::error::ErrorKind::Dispatch { .. } = e.kind() {
                     debug!(
                         "Client {} closing due to dispatch error",
-                        not_sensitive(&self.id)
+                        not_sensitive(&self.connection_id)
                     );
-                    let _ = self.close().await;
+                    let _ = self.close(CloseReason::from_dispatch_error(&e)).await;
                 }
 
                 Err(MemdxError::new(e)
@@ -503,11 +517,11 @@ where
             Err(e) => {
                 if let memdx::error::ErrorKind::Server(se) = e.kind() {
                     if se.kind() == &memdx::error::ServerErrorKind::AuthStale {
-                        info!(
+                        debug!(
                             "Client {} closing due to auth stale status",
-                            not_sensitive(&self.id)
+                            not_sensitive(&self.connection_id)
                         );
-                        let _ = self.close().await;
+                        let _ = self.close(CloseReason::AuthStale).await;
                     }
                 }
                 Err(MemdxError::new(e)
@@ -518,15 +532,11 @@ where
         }
     }
 
-    pub async fn bootstrap(&self, opts: BootstrapOptions) -> KvResult<BootstrapResult> {
-        OpBootstrap::bootstrap(OpsCore {}, self.client(), opts)
-            .await
-            .map_err(|e| {
-                MemdxError::new(e)
-                    .with_dispatched_to(self.remote_addr().to_string())
-                    .with_dispatched_to_hostname(self.remote_hostname())
-                    .with_dispatched_from(self.local_addr().to_string())
-            })
+    pub async fn bootstrap(
+        &self,
+        opts: BootstrapOptions,
+    ) -> std::result::Result<BootstrapResult, BootstrapError> {
+        OpBootstrap::bootstrap(OpsCore {}, self.client(), opts).await
     }
 
     pub async fn select_bucket(&self, req: SelectBucketRequest) -> KvResult<SelectBucketResponse> {
