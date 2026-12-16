@@ -21,6 +21,7 @@ use crate::error::ErrorKind;
 use couchbase_core::agent::Agent;
 use couchbase_core::log_redaction::{metadata, user_data};
 use couchbase_core::ondemand_agentmanager::OnDemandAgentManager;
+use couchbase_core::stats::{wait_timed, Phase, RequestTimings, Sampler, StatsCollector};
 use std::future::Future;
 use std::sync::{Arc, RwLock, Weak};
 use tokio::sync::{watch, Notify};
@@ -75,16 +76,43 @@ struct CouchbaseAgentProviderInner {
     agent: RwLock<Option<Weak<Agent>>>,
     waiter: Notify,
     dropped: ClusterDropSignal,
+    /// Weak, like the agent, so a handle does not keep it alive after the cluster is dropped.
+    stats: Weak<StatsCollector>,
+    // Both fixed for the cluster's life, so operations needn't upgrade the collector.
+    stats_enabled: bool,
+    sampler: Sampler,
+}
+
+impl CouchbaseAgentProviderInner {
+    fn new(
+        agent: Option<Weak<Agent>>,
+        dropped: ClusterDropSignal,
+        stats: Weak<StatsCollector>,
+    ) -> Self {
+        let collector = stats.upgrade();
+        Self {
+            agent: RwLock::new(agent),
+            waiter: Notify::new(),
+            dropped,
+            stats_enabled: collector.as_ref().is_some_and(|s| s.is_enabled()),
+            sampler: collector.map_or(Sampler::EVERY_REQUEST, |s| s.sampler()),
+            stats,
+        }
+    }
 }
 
 impl CouchbaseAgentProvider {
     pub fn with_agent(agent: Weak<Agent>, dropped: ClusterDropSignal) -> Self {
+        let stats = agent
+            .upgrade()
+            .map(|agent| Arc::downgrade(agent.stats()))
+            .unwrap_or_default();
         Self {
-            inner: Arc::new(CouchbaseAgentProviderInner {
-                agent: RwLock::new(Some(agent)),
-                waiter: Notify::new(),
+            inner: Arc::new(CouchbaseAgentProviderInner::new(
+                Some(agent),
                 dropped,
-            }),
+                stats,
+            )),
             agent_create_handle: None,
         }
     }
@@ -94,23 +122,24 @@ impl CouchbaseAgentProvider {
         bucket_name: String,
         dropped: ClusterDropSignal,
     ) -> Self {
-        Self::with_resolver(dropped, move |inner| async move {
+        let stats = Arc::downgrade(agent_manager.stats());
+        Self::with_resolver(dropped, stats, move |inner| async move {
             Self::create_bucket_agent(&inner, agent_manager, bucket_name).await
         })
     }
 
     /// Spawns `resolve` to fill in the agent, and cancels it, dropping
     /// everything it holds, as soon as the cluster is dropped.
-    fn with_resolver<F, Fut>(dropped: ClusterDropSignal, resolve: F) -> Self
+    fn with_resolver<F, Fut>(
+        dropped: ClusterDropSignal,
+        stats: Weak<StatsCollector>,
+        resolve: F,
+    ) -> Self
     where
         F: FnOnce(Arc<CouchbaseAgentProviderInner>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let inner = Arc::new(CouchbaseAgentProviderInner {
-            agent: RwLock::new(None),
-            waiter: Notify::new(),
-            dropped,
-        });
+        let inner = Arc::new(CouchbaseAgentProviderInner::new(None, dropped, stats));
 
         let resolving = resolve(inner.clone());
         let dropped = inner.dropped.clone();
@@ -187,6 +216,40 @@ impl CouchbaseAgentProvider {
         }
     }
 
+    /// As [`get_agent`](Self::get_agent), timing the wait for a bucket's bootstrap as the
+    /// `conn` phase. The clock is read only if the agent isn't there yet.
+    pub async fn get_agent_timed(&self, timings: Option<&RequestTimings>) -> Weak<Agent> {
+        wait_timed(timings, Phase::Conn, self.get_agent()).await
+    }
+
+    /// A provider whose agent is already gone, so it never waits.
+    #[cfg(test)]
+    pub(crate) fn with_stats_for_test(stats: Weak<StatsCollector>) -> Self {
+        let (guard, dropped) = cluster_drop_signal();
+        // The signal must stay up, or get_agent and stats users see a dropped cluster.
+        std::mem::forget(guard);
+        Self {
+            inner: Arc::new(CouchbaseAgentProviderInner::new(
+                Some(Weak::new()),
+                dropped,
+                stats,
+            )),
+            agent_create_handle: None,
+        }
+    }
+
+    pub(crate) fn stats(&self) -> &Weak<StatsCollector> {
+        &self.inner.stats
+    }
+
+    pub(crate) fn stats_enabled(&self) -> bool {
+        self.inner.stats_enabled
+    }
+
+    pub(crate) fn stats_sampler(&self) -> Sampler {
+        self.inner.sampler
+    }
+
     pub(crate) fn upgrade_agent(agent: Weak<Agent>) -> error::Result<Arc<Agent>> {
         match agent.upgrade() {
             Some(agent) => Ok(agent),
@@ -202,13 +265,38 @@ mod tests {
 
     fn pending(dropped: ClusterDropSignal) -> CouchbaseAgentProvider {
         CouchbaseAgentProvider {
-            inner: Arc::new(CouchbaseAgentProviderInner {
-                agent: RwLock::new(None),
-                waiter: Notify::new(),
-                dropped,
-            }),
+            inner: Arc::new(CouchbaseAgentProviderInner::new(None, dropped, Weak::new())),
             agent_create_handle: None,
         }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_agent_is_the_conn_phase() {
+        use couchbase_core::stats::StatsService;
+
+        let (_guard, dropped) = cluster_drop_signal();
+        let delay = Duration::from_millis(100);
+        let provider =
+            CouchbaseAgentProvider::with_resolver(dropped, Weak::new(), move |inner| async move {
+                tokio::time::sleep(delay).await;
+                *inner.agent.write().unwrap() = Some(Weak::new());
+                inner.waiter.notify_waiters();
+            });
+
+        let timings = RequestTimings::new();
+        provider.get_agent_timed(Some(&timings)).await;
+        let collector = StatsCollector::new(true);
+        collector.record_request_phases(StatsService::Kv, &timings, true);
+        let phases = collector.rotate().service(StatsService::Kv).phases;
+        let conn = timings.get(Phase::Conn);
+        assert!(conn >= delay, "{timings:?}");
+        // The wait is not left in sdk.
+        assert!(phases.get(Phase::Sdk).unwrap() < delay, "{phases:?}");
+
+        // Once there, no wait.
+        let ready = RequestTimings::new();
+        provider.get_agent_timed(Some(&ready)).await;
+        assert_eq!(ready.get(Phase::Conn), Duration::ZERO);
     }
 
     #[test]
@@ -262,12 +350,13 @@ mod tests {
         let manager = Arc::new(());
         let manager_ref = Arc::downgrade(&manager);
 
-        let provider = CouchbaseAgentProvider::with_resolver(signal, move |_inner| async move {
-            let _manager = manager;
-            // A bootstrap that never completes, like one for a bucket that
-            // does not exist.
-            std::future::pending::<()>().await;
-        });
+        let provider =
+            CouchbaseAgentProvider::with_resolver(signal, Weak::new(), move |_inner| async move {
+                let _manager = manager;
+                // A bootstrap that never completes, like one for a bucket that
+                // does not exist.
+                std::future::pending::<()>().await;
+            });
         let handle = provider.agent_create_handle.clone().unwrap();
 
         tokio::task::yield_now().await;

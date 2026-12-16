@@ -48,7 +48,13 @@ pub struct PreparedQuery<C: Client> {
 }
 
 impl<C: Client> PreparedQuery<C> {
-    pub async fn prepared_query(&self, opts: &QueryOptions) -> error::Result<QueryRespReader> {
+    /// `on_reprepare` is called with the error when running the cached statement fails and it
+    /// is prepared again.
+    pub async fn prepared_query(
+        &self,
+        opts: &QueryOptions,
+        on_reprepare: impl FnOnce(&Error),
+    ) -> error::Result<QueryRespReader> {
         // We need to clone the options so that we can modify it with any cached statement.
         let mut opts = (*opts).clone();
 
@@ -80,9 +86,9 @@ impl<C: Client> PreparedQuery<C> {
             opts.statement = None;
             opts.prepared = Some(cached_statement);
 
-            let res = self.executor.query(&opts).await;
-            if let Ok(reader) = res {
-                return Ok(reader);
+            match self.executor.query(&opts).await {
+                Ok(reader) => return Ok(reader),
+                Err(e) => on_reprepare(&e),
             }
         };
 

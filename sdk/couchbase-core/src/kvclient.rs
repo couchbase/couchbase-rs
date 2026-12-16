@@ -42,6 +42,7 @@ use crate::memdx::op_bootstrap::BootstrapOptions;
 use crate::memdx::packet::ResponsePacket;
 use crate::memdx::request::{GetErrorMapRequest, HelloRequest, SelectBucketRequest};
 use crate::service_type::ServiceType;
+use crate::stats::StatsCollector;
 use crate::tls_config::TlsConfig;
 use crate::tracingcomponent::TracingComponent;
 use crate::util::hostname_from_addr_str;
@@ -104,6 +105,7 @@ pub(crate) struct KvClientOptions {
     pub on_close_tx: Option<OnKvClientCloseHandler>,
     pub disable_decompression: bool,
     pub tracing: Arc<TracingComponent>,
+    pub stats: Arc<StatsCollector>,
     pub log_context: ConnectionLogContext,
 }
 
@@ -173,6 +175,7 @@ pub(crate) struct StdKvClient<D: Dispatcher> {
     pub(crate) reauth_lock: Arc<tokio::sync::Mutex<()>>,
 
     pub(crate) tracing: Arc<TracingComponent>,
+    pub(crate) stats: Arc<StatsCollector>,
 }
 
 impl<D> StdKvClient<D>
@@ -336,6 +339,7 @@ where
             }),
             disable_decompression: opts.disable_decompression,
             id: connection_id.clone(),
+            stats: opts.stats.clone(),
         };
 
         let attempt_start = Instant::now();
@@ -411,6 +415,7 @@ where
         let log_remote = address.clone();
         let log_bucket = opts.selected_bucket.clone();
         let log_connection_id = connection_id.clone();
+        let close_stats = opts.stats.clone();
         let close_handle = tokio::spawn(async move {
             let read_loop_closed = on_read_close_rx.await;
 
@@ -457,7 +462,7 @@ where
                     reason: &closed_event.reason,
                     next: log_context.next_after_disconnect(),
                 }
-                .log();
+                .log_and_count(&close_stats);
             }
 
             if let Some(on_close) = on_close {
@@ -507,6 +512,7 @@ where
             last_activity_timestamp_micros: AtomicI64::new(Utc::now().timestamp_micros()),
             client_close_handle: close_handle,
             tracing: opts.tracing,
+            stats: opts.stats,
         };
 
         let bootstrapped = if should_bootstrap {
@@ -812,6 +818,7 @@ pub(crate) mod tests {
             on_close_tx: Some(on_close_tx),
             disable_decompression: false,
             tracing: Default::default(),
+            stats: Default::default(),
             log_context: Default::default(),
         }
     }
@@ -1561,6 +1568,468 @@ pub(crate) mod tests {
     impl Drop for FakeMemcached {
         fn drop(&mut self) {
             self.task.abort();
+        }
+    }
+
+    /// A client of the fake memcached, bootstrapped with HELLO, recording into `stats`.
+    async fn stats_client(
+        server: &FakeMemcached,
+        stats: &Arc<StatsCollector>,
+    ) -> (StdKvClient<Client>, mpsc::Receiver<KvClientClosed>) {
+        let (tx, rx) = mpsc::channel(1);
+        let mut opts = options(server.port, tx);
+        opts.bootstrap_options.user_agent = "test".to_string();
+        opts.stats = stats.clone();
+        (StdKvClient::<Client>::new(opts).await.unwrap(), rx)
+    }
+
+    mod stats {
+        use super::*;
+        use crate::kvclient_ops::KvClientOps;
+        use crate::memdx::request::{
+            GetClusterConfigRequest, GetCollectionIdRequest, GetMetaRequest, GetRequest,
+        };
+        use crate::stats::StatsService;
+
+        #[tokio::test]
+        async fn a_kv_operation_is_one_attempt_with_its_server_duration() {
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, _rx) = stats_client(&server, &stats).await;
+            stats.rotate();
+
+            let resp = client
+                .get(GetRequest::new(0, b"key", 0), None)
+                .await
+                .unwrap();
+            assert_eq!(resp.server_duration, Some(fake_server_duration()));
+
+            let kv = stats.rotate().service(StatsService::Kv).clone();
+            assert_eq!(kv.attempts, 1);
+            assert_eq!(kv.latency.count(), 1);
+            assert_eq!(kv.server_latency.count(), 1);
+            assert_eq!(
+                kv.server_latency.max().map(|m| m.value),
+                Some(fake_server_duration())
+            );
+        }
+
+        #[tokio::test]
+        async fn an_error_response_is_an_attempt_with_its_server_duration() {
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, _rx) = stats_client(&server, &stats).await;
+            stats.rotate();
+
+            let err = client
+                .get(GetRequest::new(0, b"missing", 0), None)
+                .await
+                .unwrap_err();
+            assert!(err.is_server_error_kind(memdx::error::ServerErrorKind::KeyNotFound));
+
+            let kv = stats.rotate().service(StatsService::Kv).clone();
+            assert_eq!(kv.attempts, 1);
+            assert_eq!(
+                kv.server_latency.max().map(|m| m.value),
+                Some(fake_server_duration())
+            );
+            // Errors are counted at the operation level (3.3), not here.
+            assert!(kv.errors.is_empty());
+        }
+
+        #[tokio::test]
+        async fn get_meta_is_counted() {
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, _rx) = stats_client(&server, &stats).await;
+            stats.rotate();
+
+            client
+                .get_meta(GetMetaRequest::new(0, b"key", 0), None)
+                .await
+                .unwrap();
+
+            let kv = stats.rotate().service(StatsService::Kv).clone();
+            assert_eq!(kv.attempts, 1);
+            assert_eq!(kv.server_latency.count(), 1);
+        }
+
+        #[tokio::test]
+        async fn bootstrap_and_housekeeping_record_nothing() {
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            // HELLO is sent as the client bootstraps.
+            let (client, _rx) = stats_client(&server, &stats).await;
+
+            client
+                .get_cluster_config(GetClusterConfigRequest::new())
+                .await
+                .unwrap();
+            client
+                .get_collection_id(GetCollectionIdRequest::new("_default", "_default"))
+                .await
+                .unwrap();
+
+            let snap = stats.rotate();
+            let kv = snap.service(StatsService::Kv);
+            assert_eq!(kv.attempts, 0);
+            assert_eq!(kv.latency.count(), 0);
+            assert_eq!(snap.net.in_flight_peak, 0);
+        }
+
+        #[tokio::test]
+        async fn in_flight_rises_during_an_operation_and_returns_to_zero() {
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, _rx) = stats_client(&server, &stats).await;
+            stats.rotate();
+
+            let op = client.get(GetRequest::new(0, b"hold", 0), None);
+            let during = async {
+                server.hold_received.notified().await;
+                let snap = stats.rotate();
+                server.hold_release.notify_one();
+                snap
+            };
+            let (result, during) = tokio::join!(op, during);
+            result.unwrap();
+            assert_eq!(during.net.in_flight_peak, 1);
+
+            // The window that was open when it completed saw it held across the boundary.
+            assert_eq!(stats.rotate().net.in_flight_peak, 1);
+            // The next starts from the gauge's value, now zero.
+            assert_eq!(stats.rotate().net.in_flight_peak, 0);
+        }
+
+        #[tokio::test]
+        async fn a_dropped_operation_is_one_attempt_with_its_latency_so_far() {
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, _rx) = stats_client(&server, &stats).await;
+            stats.rotate();
+
+            let timeout = Duration::from_millis(50);
+            let started = std::time::Instant::now();
+            let result =
+                tokio::time::timeout(timeout, client.get(GetRequest::new(0, b"hold", 0), None))
+                    .await;
+            let elapsed = started.elapsed();
+            assert!(result.is_err(), "the server holds the response");
+            server.hold_release.notify_one();
+
+            let snap = stats.rotate();
+            let kv = snap.service(StatsService::Kv);
+            assert_eq!(kv.attempts, 1);
+            // No response, so no server duration.
+            assert_eq!(kv.server_latency.count(), 0);
+            let latency = kv.latency.max().unwrap().value;
+            // The attempt starts a little after the timeout does, so its latency can be a hair
+            // under the timeout; it is never more than the time the caller waited.
+            assert!(latency >= timeout / 2 && latency <= elapsed, "{latency:?}");
+        }
+
+        #[tokio::test]
+        async fn an_operation_that_was_never_sent_is_not_an_attempt() {
+            use crate::memdx::request::ReplaceRequest;
+
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, mut rx) = stats_client(&server, &stats).await;
+            stats.rotate();
+
+            // Fails to encode.
+            let err = client
+                .replace(
+                    ReplaceRequest::new(0, b"key", 0, 0, b"v", 0)
+                        .expiry(10)
+                        .preserve_expiry(true),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err.kind(), memdx::error::ErrorKind::InvalidArgument { .. }),
+                "{err:?}"
+            );
+
+            // Fails to dispatch, on a closed connection.
+            client.close(CloseReason::Shutdown).await.unwrap();
+            rx.recv().await.unwrap();
+            let err = client
+                .get(GetRequest::new(0, b"key", 0), None)
+                .await
+                .unwrap_err();
+            assert!(err.is_dispatch_error(), "{err:?}");
+
+            let snap = stats.rotate();
+            assert_eq!(snap.service(StatsService::Kv).attempts, 0);
+        }
+
+        #[tokio::test]
+        async fn disabled_records_nothing() {
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(false));
+            let (client, mut rx) = stats_client(&server, &stats).await;
+
+            client
+                .get(GetRequest::new(0, b"key", 0), None)
+                .await
+                .unwrap();
+            let _ = client.get(GetRequest::new(0, b"missing", 0), None).await;
+            client.close(CloseReason::Shutdown).await.unwrap();
+            rx.recv().await.unwrap();
+
+            stats.set_enabled(true);
+            let snap = stats.rotate();
+            let kv = snap.service(StatsService::Kv);
+            assert_eq!(kv.attempts, 0);
+            assert!(!kv.connections.has_activity());
+            assert_eq!(snap.net.in_flight_peak, 0);
+        }
+
+        #[tokio::test]
+        async fn a_timed_operation_adds_its_wire_phases() {
+            use crate::stats::{Phase, RequestTimings};
+
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, _rx) = stats_client(&server, &stats).await;
+            stats.rotate();
+
+            let timings = RequestTimings::new();
+            let held = Duration::from_millis(50);
+            let op = client.get(GetRequest::new(0, b"hold", 0), Some(&timings));
+            let server_side = async {
+                server.hold_received.notified().await;
+                tokio::time::sleep(held).await;
+                server.hold_release.notify_one();
+            };
+            let (result, ()) = tokio::join!(op, server_side);
+            result.unwrap();
+
+            // The server held the response: that is network time to the SDK, less what the
+            // server reported.
+            assert!(timings.srv_reported());
+            assert_eq!(timings.get(Phase::Srv), fake_server_duration());
+            assert!(
+                timings.get(Phase::Net) >= held - fake_server_duration(),
+                "{timings:?}"
+            );
+            assert!(timings.get(Phase::Out) > Duration::ZERO, "{timings:?}");
+            assert!(timings.get(Phase::Out) < held, "{timings:?}");
+            // An uncompressed response is handed over as it is read.
+            assert_eq!(timings.get(Phase::Compress), Duration::ZERO);
+            assert!(timings.get(Phase::Wake) < held, "{timings:?}");
+            // Phases the client doesn't own are left alone.
+            assert_eq!(timings.get(Phase::Conn), Duration::ZERO);
+            assert_eq!(timings.get(Phase::Retry), Duration::ZERO);
+            assert_eq!(timings.get(Phase::Encode), Duration::ZERO);
+
+            // The request's bytes were buffered for writing until written: at least its header
+            // and key.
+            let snap = stats.rotate();
+            assert!(snap.net.write_buf_peak >= 24 + 4, "{:?}", snap.net);
+            // Released once written: nothing carries into the next window.
+            assert_eq!(stats.rotate().net.write_buf_peak, 0);
+            // Recording the phases is left to whoever ends the request.
+            assert!(snap.service(StatsService::Kv).phases.is_empty());
+        }
+
+        #[tokio::test]
+        async fn decompressing_a_response_is_timed_as_compress() {
+            use crate::stats::{Phase, RequestTimings};
+
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, _rx) = stats_client(&server, &stats).await;
+
+            let timings = RequestTimings::new();
+            let resp = client
+                .get(GetRequest::new(0, b"snappy", 0), Some(&timings))
+                .await
+                .unwrap();
+            assert_eq!(resp.value.len(), SNAPPY_VALUE_LEN);
+            assert!(timings.get(Phase::Compress) > Duration::ZERO, "{timings:?}");
+        }
+
+        #[tokio::test]
+        async fn an_attempt_inside_a_request_is_in_flight_as_the_request() {
+            use crate::stats::request_scope;
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, _closed_rx) = stats_client(&server, &stats).await;
+            stats.rotate();
+
+            client
+                .get(GetRequest::new(0, b"key", 0), None)
+                .await
+                .unwrap();
+            assert_eq!(stats.rotate().net.in_flight_peak, 1);
+
+            request_scope::scope(&stats, async {
+                client
+                    .get(GetRequest::new(0, b"key", 0), None)
+                    .await
+                    .unwrap();
+            })
+            .await;
+            let snap = stats.rotate();
+            assert_eq!(snap.net.in_flight_peak, 1);
+            assert_eq!(snap.service(StatsService::Kv).attempts, 1);
+        }
+
+        #[tokio::test]
+        async fn a_response_nobody_waits_for_leaves_the_connection_up() {
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, mut closed_rx) = stats_client(&server, &stats).await;
+            stats.rotate();
+
+            // The caller keeps waiting (so its entry isn't cancelled) while its response finds
+            // nobody to hand it to, then gives up.
+            let held = tokio::time::timeout(
+                Duration::from_millis(200),
+                client.get(GetRequest::new(0, b"hold", 0), None),
+            );
+            let abandon = async {
+                server.hold_received.notified().await;
+                let senders = client.cli.abandon_pending_responses();
+                server.hold_release.notify_one();
+                senders
+            };
+            let (result, _senders) = tokio::join!(held, abandon);
+            assert!(result.is_err(), "nobody answered the abandoned caller");
+
+            // Its response arrives first on the connection, which still serves the next request.
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                client.get(GetRequest::new(0, b"key", 0), None),
+            )
+            .await
+            .expect("the connection still answers")
+            .unwrap();
+            assert!(closed_rx.try_recv().is_err(), "the connection closed");
+            let snap = stats.rotate();
+            assert_eq!(
+                snap.service(StatsService::Kv)
+                    .connections
+                    .unexpected_disconnects,
+                0
+            );
+        }
+
+        #[tokio::test]
+        async fn a_dropped_timed_operation_adds_out_and_net_so_far() {
+            use crate::stats::{Phase, RequestTimings};
+
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, _rx) = stats_client(&server, &stats).await;
+
+            let timings = RequestTimings::new();
+            let timeout = Duration::from_millis(50);
+            let result = tokio::time::timeout(
+                timeout,
+                client.get(GetRequest::new(0, b"hold", 0), Some(&timings)),
+            )
+            .await;
+            assert!(result.is_err(), "the server holds the response");
+            server.hold_release.notify_one();
+
+            assert!(timings.get(Phase::Out) > Duration::ZERO, "{timings:?}");
+            assert!(timings.get(Phase::Net) >= timeout / 2, "{timings:?}");
+            assert!(!timings.srv_reported());
+            assert_eq!(timings.get(Phase::Wake), Duration::ZERO);
+        }
+
+        #[tokio::test]
+        async fn an_unsampled_request_counts_its_attempt_but_times_nothing() {
+            use crate::stats::{Phase, RequestTimings};
+
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, _rx) = stats_client(&server, &stats).await;
+            stats.rotate();
+
+            // The request's sampling decision holds for its attempt, whatever the collector's
+            // own rate.
+            let timings = RequestTimings::unsampled_at(std::time::Instant::now());
+            client
+                .get(GetRequest::new(0, b"snappy", 0), Some(&timings))
+                .await
+                .unwrap();
+            for phase in Phase::ALL {
+                assert_eq!(timings.get(phase), Duration::ZERO, "{phase:?}");
+            }
+            assert!(!timings.srv_reported());
+            stats.record_request_phases(StatsService::Kv, &timings, true);
+
+            let snap = stats.rotate();
+            let kv = snap.service(StatsService::Kv);
+            assert_eq!(kv.attempts, 1);
+            assert_eq!(kv.latency.count(), 0);
+            assert!(kv.phases.is_empty());
+        }
+
+        #[tokio::test]
+        async fn disabled_adds_no_phases() {
+            use crate::stats::{Phase, RequestTimings};
+
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(false));
+            let (client, _rx) = stats_client(&server, &stats).await;
+
+            let timings = RequestTimings::new();
+            client
+                .get(GetRequest::new(0, b"snappy", 0), Some(&timings))
+                .await
+                .unwrap();
+            for phase in Phase::ALL {
+                assert_eq!(timings.get(phase), Duration::ZERO, "{phase:?}");
+            }
+            assert!(!timings.srv_reported());
+            stats.set_enabled(true);
+            assert_eq!(stats.rotate().net.write_buf_peak, 0);
+        }
+
+        #[tokio::test]
+        async fn a_planned_close_counts_as_closed() {
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (client, mut rx) = stats_client(&server, &stats).await;
+
+            client
+                .close(CloseReason::NodeRemoved {
+                    rev_epoch: 1,
+                    rev_id: 7,
+                })
+                .await
+                .unwrap();
+            rx.recv().await.unwrap();
+
+            let connections = stats.rotate().service(StatsService::Kv).connections.clone();
+            assert_eq!(connections.closed, 1);
+            assert_eq!(connections.unexpected_disconnects, 0);
+        }
+
+        #[tokio::test]
+        async fn a_server_close_counts_as_an_unexpected_disconnect() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                drop(socket);
+            });
+            let stats = Arc::new(StatsCollector::new(true));
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut opts = options(port, tx);
+            opts.stats = stats.clone();
+            let _client = StdKvClient::<Client>::new(opts).await.unwrap();
+            rx.recv().await.unwrap();
+
+            let connections = stats.rotate().service(StatsService::Kv).connections.clone();
+            assert_eq!(connections.unexpected_disconnects, 1);
+            assert_eq!(connections.closed, 0);
         }
     }
 }

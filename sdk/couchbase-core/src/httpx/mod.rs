@@ -17,6 +17,7 @@
  */
 
 pub mod client;
+pub(crate) mod connect_stats;
 pub(crate) mod connection_log;
 pub mod decoder;
 pub mod error;

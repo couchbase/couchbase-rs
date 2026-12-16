@@ -19,7 +19,7 @@
 //! HTTP service connection lines (SDK-RFC 87).
 //!
 //! reqwest pools connections internally, so this uses the RFC's escape clause for platform HTTP
-//! clients: no attempt, connected or closed lines. Connect failures
+//! clients: no attempt, connected or closed lines, and no `closed` stats field. Connect failures
 //! and unexpected disconnects are found from the errors of the requests that hit them, and
 //! logged at WARN; the SDK can't tell here whether the node is still in the topology.
 //!
@@ -34,6 +34,7 @@ use crate::connection_outcome::{
 };
 use crate::log_redaction::{not_sensitive, system_data, user_data};
 use crate::service_type::ServiceType;
+use crate::stats::{ConnectionEvent, StatsCollector, StatsService};
 use std::error::Error as StdError;
 use std::fmt::{self, Display, Formatter};
 use std::io;
@@ -235,10 +236,22 @@ impl Display for HttpDisconnected<'_> {
     }
 }
 
-/// Logs a request error if it is a connection failure. The endpoint is built only
+impl HttpConnectionFailure {
+    pub(crate) fn stats_event(self) -> ConnectionEvent {
+        match self {
+            HttpConnectionFailure::ConnectFailed { category, .. } => {
+                ConnectionEvent::ConnectFailed(category)
+            }
+            HttpConnectionFailure::UnexpectedDisconnect => ConnectionEvent::UnexpectedDisconnect,
+        }
+    }
+}
+
+/// Logs and counts a request error if it is a connection failure. The endpoint is built only
 /// here, from the error's URL (the one that failed, after any redirects), so successful
 /// requests pay nothing for it.
 pub(crate) fn report_request_error(
+    stats: Option<&StatsCollector>,
     service: Option<&ServiceType>,
     remote_addr: Option<SocketAddr>,
     elapsed: Option<Duration>,
@@ -247,6 +260,12 @@ pub(crate) fn report_request_error(
     let Some(failure) = classify(err) else {
         return;
     };
+    if let (Some(stats), Some(service)) = (
+        stats,
+        service.and_then(|s| StatsService::from_service_type(s.clone())),
+    ) {
+        stats.record_connection_event(service, failure.stats_event());
+    }
     // Errors reading a body have no URL; only the disconnect line, which shows no TLS, can
     // come from one.
     let endpoint = match err
@@ -448,6 +467,7 @@ pub(crate) mod tests {
         });
         let ((), lines) = capture_logs(|| {
             report_request_error(
+                None,
                 Some(&ServiceType::QUERY),
                 None,
                 Some(Duration::from_millis(12)),
@@ -510,7 +530,7 @@ pub(crate) mod tests {
                 .unwrap_err()
         });
         assert_eq!(classify(&err), None, "{err:?}");
-        let ((), lines) = capture_logs(|| report_request_error(None, None, None, &err));
+        let ((), lines) = capture_logs(|| report_request_error(None, None, None, None, &err));
         assert!(at_level(&lines, "WARN").is_empty(), "{lines:?}");
     }
 
@@ -524,6 +544,7 @@ pub(crate) mod tests {
         });
         let ((), lines) = capture_logs(|| {
             report_request_error(
+                None,
                 Some(&ServiceType::QUERY),
                 None,
                 Some(Duration::from_millis(3)),
@@ -554,8 +575,9 @@ pub(crate) mod tests {
             let addr = serve_once(b"HTTP/1.1 200 OK\r\nContent-Le").await;
             (addr, get(format!("http://{addr}/")).await)
         });
-        let ((), lines) =
-            capture_logs(|| report_request_error(Some(&ServiceType::SEARCH), None, None, &err));
+        let ((), lines) = capture_logs(|| {
+            report_request_error(None, Some(&ServiceType::SEARCH), None, None, &err)
+        });
         let warn_lines = at_level(&lines, "WARN");
         assert_eq!(warn_lines.len(), 1, "{lines:?}");
         let prefix = format!(
@@ -576,7 +598,7 @@ pub(crate) mod tests {
                 get(format!("http://{addr}/pools/default/b/bucket")).await,
             )
         });
-        let ((), lines) = capture_logs(|| report_request_error(None, None, None, &err));
+        let ((), lines) = capture_logs(|| report_request_error(None, None, None, None, &err));
         let warn_lines = at_level(&lines, "WARN");
         assert_eq!(warn_lines.len(), 1, "{lines:?}");
         assert!(

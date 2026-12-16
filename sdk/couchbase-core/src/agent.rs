@@ -86,6 +86,7 @@ use crate::kvendpointclientmanager::{
     KvEndpointClientManager, KvEndpointClientManagerOptions, StdKvEndpointClientManager,
 };
 use crate::orphan_reporter::OrphanReporter;
+use crate::stats::StatsCollector;
 use crate::tracingcomponent::{TracingComponent, TracingComponentConfig};
 use arc_swap::ArcSwap;
 use std::cmp::Ordering;
@@ -176,6 +177,7 @@ pub(crate) struct AgentInner {
     pub(crate) mgmt: MgmtComponent<ReqwestClient>,
     pub(crate) diagnostics: DiagnosticsComponent<ReqwestClient, AgentClientManager>,
     pub(crate) tracing: Arc<TracingComponent>,
+    pub(crate) stats: Arc<StatsCollector>,
 }
 
 /// Extra time a first-config connection attempt gets, so its own deadline (which reports the
@@ -477,6 +479,7 @@ impl Agent {
             max_idle_connections_per_host: state.http_max_idle_connections_per_host,
             tcp_keep_alive_time: Some(state.tcp_keep_alive_time),
             connect_timeout: Some(state.kv_connect_timeout),
+            stats: opts.stats.clone(),
         })?);
 
         let err_map_component = Arc::new(ErrMapComponent::new());
@@ -497,6 +500,7 @@ impl Agent {
             first_http_client_configs,
             http_client.clone(),
             err_map_component.clone(),
+            &opts.stats,
         )
         .await?;
 
@@ -569,6 +573,7 @@ impl Agent {
                 disable_decompression: opts.compression_config.disable_decompression,
                 selected_bucket: opts.bucket_name,
                 tracing: tracing.clone(),
+                stats: opts.stats.clone(),
             })
             .await?,
         );
@@ -600,7 +605,10 @@ impl Agent {
             },
         ));
 
-        let retry_manager = Arc::new(RetryManager::new(err_map_component.clone()));
+        let retry_manager = Arc::new(RetryManager::new(
+            err_map_component.clone(),
+            opts.stats.clone(),
+        ));
         let compression_manager = Arc::new(CompressionManager::new(opts.compression_config));
 
         let crud = CrudComponent::new(
@@ -697,6 +705,7 @@ impl Agent {
             search,
             diagnostics,
             tracing,
+            stats: opts.stats,
         });
 
         let inner_clone = Arc::downgrade(&inner);
@@ -773,6 +782,7 @@ impl Agent {
         http_configs: HashMap<String, FirstHttpConfig>,
         http_client: Arc<C>,
         err_map_component: Arc<ErrMapComponent>,
+        stats: &Arc<StatsCollector>,
     ) -> Result<(ParsedConfig, String)> {
         let connect_timeout = state.kv_connect_timeout;
         // Each round tries every seed node once, so the attempt number counts rounds.
@@ -815,6 +825,7 @@ impl Agent {
                         on_close_tx: None,
                         disable_decompression: false,
                         tracing: Default::default(),
+                        stats: stats.clone(),
                         log_context: Default::default(),
                     }),
                 )
@@ -826,7 +837,7 @@ impl Agent {
                         Err(e) => {
                             ConnectFailed::from_error(endpoint, round, &e, attempt_start.elapsed())
                                 .with_reason(OpenReason::FirstConfig)
-                                .log();
+                                .log_and_count(stats);
                             continue;
                         }
                     },
@@ -839,7 +850,7 @@ impl Agent {
                         )
                         .at_stage(progress.stage())
                         .with_reason(OpenReason::FirstConfig)
-                        .log();
+                        .log_and_count(stats);
                         continue;
                     }
                 };
@@ -851,7 +862,7 @@ impl Agent {
                     info: client.connect_info(),
                     reason: Some(OpenReason::FirstConfig),
                 }
-                .log();
+                .log_and_count(stats);
 
                 let raw_config = match client
                     .get_cluster_config(GetClusterConfigRequest {
@@ -1066,6 +1077,11 @@ impl Agent {
 
     pub(crate) fn get_bucket_name(&self) -> Option<String> {
         self.inner.get_bucket_name()
+    }
+
+    /// The periodic stats collector, shared by every agent of the SDK instance.
+    pub fn stats(&self) -> &Arc<StatsCollector> {
+        &self.inner.stats
     }
 }
 

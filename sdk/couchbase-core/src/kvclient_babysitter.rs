@@ -37,6 +37,7 @@ use crate::memdx::packet::ResponsePacket;
 use crate::orphan_reporter::OrphanContext;
 use crate::results::diagnostics::EndpointDiagnostics;
 use crate::service_type::ServiceType;
+use crate::stats::StatsCollector;
 use crate::tls_config::TlsConfig;
 use crate::tracingcomponent::TracingComponent;
 use crate::{authenticator, error, kvclient};
@@ -105,6 +106,7 @@ pub(crate) struct KvClientBabysitterOptions<K: KvClient> {
     pub auth: Authenticator,
     pub selected_bucket: Option<String>,
     pub tracing: Arc<TracingComponent>,
+    pub stats: Arc<StatsCollector>,
     /// Why the first connection is opened.
     pub open_reason: OpenReason,
     /// See `ConnectionLogContext::sdk_shutdown`.
@@ -141,6 +143,7 @@ struct StaticKvClientOptions {
     pub disable_decompression: bool,
     pub unsolicited_packet_tx: Option<UnsolicitedPacketSender>,
     pub orphan_handler: Option<OrphanResponseHandler>,
+    pub stats: Arc<StatsCollector>,
     pub sdk_shutdown: CancellationToken,
 }
 
@@ -264,6 +267,7 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
             on_close_tx: None,
             disable_decompression: client_opts.static_kv_client_options.disable_decompression,
             tracing: client_opts.tracing.clone(),
+            stats: client_opts.static_kv_client_options.stats.clone(),
             log_context: ConnectionLogContext {
                 node_departed: Some(client_opts.shutdown_token.clone()),
                 reconnects: !client_opts.on_demand_connect,
@@ -343,7 +347,7 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
                             info: client.connect_info(),
                             reason: Some(open_reason),
                         }
-                        .log();
+                        .log_and_count(&client_opts.static_kv_client_options.stats);
                         debug!(
                             "Client babysitter {} changing client {} connection state to Connected",
                             not_sensitive(&client_opts.id),
@@ -498,7 +502,7 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
                         ConnectFailed::from_error(endpoint, attempt, &e, attempt_start.elapsed())
                             .with_reason(open_reason)
                             .with_next(next)
-                            .log();
+                            .log_and_count(&client_opts.static_kv_client_options.stats);
 
                         let mut guard = state.lock().unwrap();
 
@@ -570,6 +574,7 @@ impl<K: KvClient + KvClientOps + 'static> KvClientBabysitter for StdKvClientBaby
                 unsolicited_packet_tx: opts.unsolicited_packet_tx,
                 orphan_handler: opts.orphan_handler,
                 disable_decompression: opts.disable_decompression,
+                stats: opts.stats,
                 sdk_shutdown: opts.sdk_shutdown,
             },
             fast_client: Arc::new(ArcSwap::from_pointee(StdKvClientBabysitterClientState {

@@ -72,6 +72,7 @@ impl RawJsonRowStreamer {
         loop {
             if !self.stream.more().await {
                 self.state = RowStreamState::End;
+                self.stream.read_to_end().await;
                 break;
             }
 
@@ -176,6 +177,7 @@ impl RawJsonRowStreamer {
                     Token::String(s) => s,
                     Token::Delim('}') => {
                         self.state = RowStreamState::End;
+                        self.stream.read_to_end().await;
 
                         let metadata = match serde_json::to_vec(&self.attribs).map_err(|e| {
                             Error::new_message_error(format!("failed to encode metadata: {e}"))
@@ -242,5 +244,69 @@ impl RawJsonRowStreamer {
         stream::unfold(self, |mut stream| async move {
             stream.next().await.map(|row| (row, stream))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    /// Records when it is read to its end.
+    struct Body {
+        chunks: Vec<Bytes>,
+        ended: Arc<AtomicBool>,
+    }
+
+    impl Stream for Body {
+        type Item = HttpxResult<Bytes>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.chunks.is_empty() {
+                self.ended.store(true, Ordering::SeqCst);
+                Poll::Ready(None)
+            } else {
+                Poll::Ready(Some(Ok(self.chunks.remove(0))))
+            }
+        }
+    }
+
+    fn streamer(chunks: &[&'static [u8]]) -> (RawJsonRowStreamer, Arc<AtomicBool>) {
+        let ended = Arc::new(AtomicBool::new(false));
+        let body = Body {
+            chunks: chunks.iter().map(|c| Bytes::from_static(c)).collect(),
+            ended: ended.clone(),
+        };
+        (
+            RawJsonRowStreamer::new(Decoder::new(body), "results"),
+            ended,
+        )
+    }
+
+    #[tokio::test]
+    async fn reads_the_body_to_its_end_after_the_metadata() {
+        let (mut s, ended) = streamer(&[b"{\"results\":[1,2],", b"\"status\":\"success\"}", b"\n"]);
+        s.read_prelude().await.unwrap();
+        assert!(matches!(s.next().await, Some(Ok(RawJsonRowItem::Row(_)))));
+        assert!(matches!(s.next().await, Some(Ok(RawJsonRowItem::Row(_)))));
+        assert!(!ended.load(Ordering::SeqCst));
+        assert!(matches!(
+            s.next().await,
+            Some(Ok(RawJsonRowItem::Metadata(_)))
+        ));
+        assert!(ended.load(Ordering::SeqCst));
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reads_the_body_to_its_end_when_there_are_no_rows() {
+        let (mut s, ended) = streamer(&[b"{\"status\":\"fatal\"}", b"\n"]);
+        s.read_prelude().await.unwrap();
+        assert!(ended.load(Ordering::SeqCst));
+        assert!(!s.has_more_rows().await);
     }
 }

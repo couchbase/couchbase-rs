@@ -17,7 +17,7 @@
  */
 use crate::collectionresolver::CollectionResolver;
 use crate::error::{Error, Result};
-use crate::kv_orchestration::{orchestrate_kv_client, KvClientManagerClientType};
+use crate::kv_orchestration::{orchestrate_housekeeping_kv_client, KvClientManagerClientType};
 use crate::kvclient_ops::KvClientOps;
 use crate::kvendpointclientmanager::KvEndpointClientManager;
 use crate::memdx::request::GetCollectionIdRequest;
@@ -53,7 +53,7 @@ where
         scope_name: &str,
         collection_name: &str,
     ) -> Result<(u32, u64)> {
-        let resp: GetCollectionIdResponse = orchestrate_kv_client(
+        let resp: GetCollectionIdResponse = orchestrate_housekeeping_kv_client(
             self.conn_mgr.clone(),
             async |client: Arc<KvClientManagerClientType<K>>| {
                 client

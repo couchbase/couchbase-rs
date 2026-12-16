@@ -20,6 +20,7 @@ use serde::Deserialize;
 use std::error::Error as StdError;
 use std::fmt::{Display, Formatter, Pointer};
 use std::io;
+use std::time::Duration;
 
 use crate::memdx::opcode::OpCode;
 use crate::memdx::status::Status;
@@ -170,6 +171,10 @@ impl Error {
         self
     }
 
+    pub fn server_duration(&self) -> Option<Duration> {
+        self.server_error().and_then(|e| e.server_duration)
+    }
+
     // The server error is the kind itself, a resource error's cause, or, for an InvalidArgs
     // status, the source of an invalid argument error.
     pub(crate) fn server_error(&self) -> Option<&ServerError> {
@@ -182,6 +187,22 @@ impl Error {
                 .as_ref()
                 .and_then(|s| s.downcast_ref::<ServerError>()),
         }
+    }
+
+    pub(crate) fn with_server_duration(mut self, duration: Duration) -> Error {
+        let server_error = match self.inner.kind.as_mut() {
+            ErrorKind::Server(e) => Some(e),
+            ErrorKind::Resource(e) => Some(&mut e.cause),
+            _ => self
+                .inner
+                .source
+                .as_mut()
+                .and_then(|s| s.downcast_mut::<ServerError>()),
+        };
+        if let Some(e) = server_error {
+            e.server_duration = Some(duration);
+        }
+        self
     }
 }
 
@@ -343,6 +364,7 @@ pub struct ServerError {
     op_code: OpCode,
     status: Status,
     opaque: u32,
+    server_duration: Option<Duration>,
 }
 
 impl StdError for ServerError {}
@@ -384,6 +406,7 @@ impl ServerError {
             op_code,
             status,
             opaque,
+            server_duration: None,
         }
     }
 
@@ -403,6 +426,10 @@ impl ServerError {
 
     pub fn config(&self) -> Option<&Vec<u8>> {
         self.config.as_ref()
+    }
+
+    pub fn server_duration(&self) -> Option<Duration> {
+        self.server_duration
     }
 
     pub fn context(&self) -> Option<&Vec<u8>> {

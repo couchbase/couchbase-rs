@@ -24,6 +24,7 @@ use crate::httpx::client::Client;
 use crate::httpx::request::{Auth, BasicAuth, BearerAuth};
 use crate::retrybesteffort::BackoffCalculator;
 use crate::service_type::ServiceType;
+use crate::stats::{request_scope, StatsService};
 use crate::util::get_host_port_from_uri;
 use rand::{Rng, RngExt};
 use std::collections::{HashMap, HashSet};
@@ -253,6 +254,14 @@ impl<C: Client> HttpComponent<C> {
         )))
     }
 
+    /// Names the request's stats service before endpoint selection, so a request that fails
+    /// before sending still records its phases.
+    fn claim_service(&self) {
+        if let Some(service) = StatsService::from_service_type(self.service_type.clone()) {
+            request_scope::http_service(service);
+        }
+    }
+
     pub fn user_agent(&self) -> &str {
         &self.user_agent
     }
@@ -267,6 +276,7 @@ impl<C: Client> HttpComponent<C> {
         Fut: Future<Output = error::Result<Resp>> + Send,
         Resp: Send,
     {
+        self.claim_service();
         if let Some(endpoint_id) = endpoint_id {
             let (client, endpoint_properties) = self.select_specific_endpoint(&endpoint_id)?;
 
@@ -314,6 +324,7 @@ impl<C: Client> HttpComponent<C> {
         let Some(node_uuid) = node_uuid else {
             return self.orchestrate_endpoint(None, operation).await;
         };
+        self.claim_service();
 
         let (client, endpoint_id, endpoint) = self.select_node_endpoint(node_uuid)?;
 
@@ -334,6 +345,7 @@ impl<C: Client> HttpComponent<C> {
     where
         T: NodeTarget,
     {
+        self.claim_service();
         let guard = self.state.lock().unwrap();
         let state = &*guard;
 
@@ -381,7 +393,7 @@ impl<C: Client> HttpComponent<C> {
             let sleep = backoff.backoff(attempt_idx);
             debug!("Retrying ensure_resource, after {sleep:?}, attempt number: {attempt_idx}");
 
-            tokio::time::sleep(sleep).await;
+            request_scope::retry_wait(tokio::time::sleep(sleep)).await;
             attempt_idx += 1;
         }
     }

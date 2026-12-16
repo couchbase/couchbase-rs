@@ -78,7 +78,7 @@ impl Collection {
             .await;
         let (value, flags) = match self
             .tracing_client
-            .with_request_encoding_span(|| transcoding::json::encode(value))
+            .with_request_encoding_span(|| ctx.encode(|| transcoding::json::encode(value)))
             .instrument(ctx.span().clone())
             .await
         {
@@ -90,7 +90,7 @@ impl Collection {
         };
         let result = self
             .core_kv_client
-            .upsert(id.as_ref(), &value, flags, options)
+            .upsert(id.as_ref(), &value, flags, options, ctx.request_timings())
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -144,7 +144,7 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .upsert(id.as_ref(), value, flags, options)
+            .upsert(id.as_ref(), value, flags, options, ctx.request_timings())
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -175,7 +175,7 @@ impl Collection {
             .await;
         let (value, flags) = match self
             .tracing_client
-            .with_request_encoding_span(|| transcoding::json::encode(value))
+            .with_request_encoding_span(|| ctx.encode(|| transcoding::json::encode(value)))
             .instrument(ctx.span().clone())
             .await
         {
@@ -187,7 +187,7 @@ impl Collection {
         };
         let result = self
             .core_kv_client
-            .insert(id.as_ref(), &value, flags, options)
+            .insert(id.as_ref(), &value, flags, options, ctx.request_timings())
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -212,7 +212,7 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .insert(id.as_ref(), value, flags, options)
+            .insert(id.as_ref(), value, flags, options, ctx.request_timings())
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -243,7 +243,7 @@ impl Collection {
             .await;
         let (value, flags) = match self
             .tracing_client
-            .with_request_encoding_span(|| transcoding::json::encode(value))
+            .with_request_encoding_span(|| ctx.encode(|| transcoding::json::encode(value)))
             .instrument(ctx.span().clone())
             .await
         {
@@ -255,7 +255,7 @@ impl Collection {
         };
         let result = self
             .core_kv_client
-            .replace(id.as_ref(), &value, flags, options)
+            .replace(id.as_ref(), &value, flags, options, ctx.request_timings())
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -280,7 +280,7 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .replace(id.as_ref(), value, flags, options)
+            .replace(id.as_ref(), value, flags, options, ctx.request_timings())
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -311,7 +311,11 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .remove(id.as_ref(), options.into().unwrap_or_default())
+            .remove(
+                id.as_ref(),
+                options.into().unwrap_or_default(),
+                ctx.request_timings(),
+            )
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -352,7 +356,11 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .get(id.as_ref(), options.into().unwrap_or_default())
+            .get(
+                id.as_ref(),
+                options.into().unwrap_or_default(),
+                ctx.request_timings(),
+            )
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -411,6 +419,7 @@ impl Collection {
                 id.as_ref(),
                 strategy.into(),
                 options.into().unwrap_or_default(),
+                ctx.request_timings(),
             )
             .instrument(ctx.span().clone())
             .await;
@@ -437,7 +446,11 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .exists(id.as_ref(), options.into().unwrap_or_default())
+            .exists(
+                id.as_ref(),
+                options.into().unwrap_or_default(),
+                ctx.request_timings(),
+            )
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -467,7 +480,12 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .get_and_touch(id.as_ref(), expiry, options.into().unwrap_or_default())
+            .get_and_touch(
+                id.as_ref(),
+                expiry,
+                options.into().unwrap_or_default(),
+                ctx.request_timings(),
+            )
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -501,7 +519,12 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .get_and_lock(id.as_ref(), lock_time, options.into().unwrap_or_default())
+            .get_and_lock(
+                id.as_ref(),
+                lock_time,
+                options.into().unwrap_or_default(),
+                ctx.request_timings(),
+            )
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -531,7 +554,12 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .unlock(id.as_ref(), cas, options.into().unwrap_or_default())
+            .unlock(
+                id.as_ref(),
+                cas,
+                options.into().unwrap_or_default(),
+                ctx.request_timings(),
+            )
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -561,7 +589,12 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .touch(id.as_ref(), expiry, options.into().unwrap_or_default())
+            .touch(
+                id.as_ref(),
+                expiry,
+                options.into().unwrap_or_default(),
+                ctx.request_timings(),
+            )
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -614,7 +647,12 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .lookup_in(id.as_ref(), specs, options.into().unwrap_or_default())
+            .lookup_in(
+                id.as_ref(),
+                specs,
+                options.into().unwrap_or_default(),
+                ctx.request_timings(),
+            )
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -663,7 +701,12 @@ impl Collection {
             .await;
         let result = self
             .core_kv_client
-            .mutate_in(id.as_ref(), specs, options.into().unwrap_or_default())
+            .mutate_in(
+                id.as_ref(),
+                specs,
+                options.into().unwrap_or_default(),
+                ctx.request_timings(),
+            )
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());

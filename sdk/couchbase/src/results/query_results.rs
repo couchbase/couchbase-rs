@@ -16,6 +16,7 @@
  *
  */
 
+use crate::clients::tracing_client::StreamErrorCounter;
 use crate::error;
 use couchbase_core::queryx;
 use couchbase_core::results::query::QueryResultStream;
@@ -57,6 +58,7 @@ use std::time::Duration;
 /// ```
 pub struct QueryResult {
     wrapped: QueryResultStream,
+    stream_errors: Option<StreamErrorCounter>,
 }
 
 /// A warning returned by the query engine (non-fatal).
@@ -195,12 +197,24 @@ impl<'a> From<&'a queryx::query_result::MetaData> for QueryMetaData<'a> {
 
 impl From<QueryResultStream> for QueryResult {
     fn from(wrapped: QueryResultStream) -> Self {
-        Self { wrapped }
+        Self {
+            wrapped,
+            stream_errors: None,
+        }
+    }
+}
+
+impl QueryResult {
+    /// Counts an error read from the rows in the periodic stats.
+    pub(crate) fn count_stream_errors(mut self, counter: Option<StreamErrorCounter>) -> Self {
+        self.stream_errors = counter;
+        self
     }
 }
 
 struct QueryRows<'a, V: DeserializeOwned> {
     wrapped: &'a mut QueryResultStream,
+    stream_errors: &'a mut Option<StreamErrorCounter>,
     phantom_data: PhantomData<&'a V>,
 }
 
@@ -210,7 +224,11 @@ impl<V: DeserializeOwned> Stream for QueryRows<'_, V> {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let row = match self.wrapped.poll_next_unpin(cx) {
             Poll::Ready(Some(Ok(row))) => row,
-            Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into()))),
+            Poll::Ready(Some(Err(e))) => {
+                let e = error::Error::from(e);
+                StreamErrorCounter::record(self.stream_errors, &e);
+                return Poll::Ready(Some(Err(e)));
+            }
             Poll::Ready(None) => return Poll::Ready(None),
             Poll::Pending => return Poll::Pending,
         };
@@ -254,6 +272,7 @@ impl QueryResult {
     ) -> impl Stream<Item = error::Result<V>> + 'a {
         QueryRows {
             wrapped: &mut self.wrapped,
+            stream_errors: &mut self.stream_errors,
             phantom_data: PhantomData,
         }
     }

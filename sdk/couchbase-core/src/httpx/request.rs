@@ -33,6 +33,7 @@ pub struct Request {
     pub(crate) headers: HashMap<String, String>,
     pub(crate) unique_id: Option<String>,
     pub(crate) service: Option<ServiceType>,
+    pub(crate) is_housekeeping: bool,
 }
 
 // The body and header values can hold credentials, so only the header names are shown.
@@ -48,6 +49,7 @@ impl std::fmt::Debug for Request {
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("unique_id", &self.unique_id)
             .field("service", &self.service)
+            .field("is_housekeeping", &self.is_housekeeping)
             .finish()
     }
 }
@@ -64,6 +66,7 @@ impl Request {
             headers: HashMap::new(),
             unique_id: None,
             service: None,
+            is_housekeeping: false,
         }
     }
 
@@ -92,9 +95,15 @@ impl Request {
         self
     }
 
-    /// Named in connection log lines.
+    /// Named in connection log lines; a request with no service isn't counted in the stats.
     pub fn service(mut self, service: impl Into<Option<ServiceType>>) -> Self {
         self.service = service.into();
+        self
+    }
+
+    /// Config fetches and the like, which the periodic stats don't count as attempts.
+    pub fn housekeeping(mut self, is_housekeeping: bool) -> Self {
+        self.is_housekeeping = is_housekeeping;
         self
     }
 

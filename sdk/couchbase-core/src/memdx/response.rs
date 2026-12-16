@@ -519,6 +519,12 @@ impl TryFromClientResponse for GetMetaResponse {
     }
 }
 
+impl TraceAttributes for GetMetaResponse {
+    fn server_duration(&self) -> Option<Duration> {
+        self.server_duration
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct DeleteResponse {
     pub cas: u64,

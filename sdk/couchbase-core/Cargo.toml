@@ -23,6 +23,7 @@ bytes = "1.11"
 chrono = "0.4.44"
 crc32fast = "1.5"
 futures = "0.3.32"
+hdrhistogram = { version = "7.5", default-features = false }
 hmac = "0.12.1"
 http = "1.4"
 hyper = { version = "1.11", default-features = false }
@@ -48,6 +49,8 @@ tokio = { version = "1.50", features = ["full"] }
 tokio-native-tls = { version = "0.3.1", optional = true }
 tokio-stream = "0.1.18"
 tokio-util = { version = "0.7.18", features = ["codec"] }
+tower-layer = "0.3.3"
+tower-service = "0.3.3"
 
 tokio-rustls = { version = "0.26.4", optional = true }
 

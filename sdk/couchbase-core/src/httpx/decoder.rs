@@ -136,6 +136,14 @@ impl Decoder {
         }
     }
 
+    /// Discards the rest of the body, to its end or an error, so the stream finishes: the
+    /// connection returns to the pool and the stats attempt ends.
+    pub async fn read_to_end(&mut self) {
+        self.buf.clear();
+        self.scanp = 0;
+        while let Some(Ok(_)) = self.r.next().await {}
+    }
+
     async fn refill(&mut self) -> Option<HttpxResult<()>> {
         // Make room to read more into the buffer.
         // First slide down data already consumed.

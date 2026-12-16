@@ -20,6 +20,8 @@ use couchbase_core::ondemand_agentmanager::OnDemandAgentManager;
 use couchbase_core::options::crud::UpsertOptions;
 use couchbase_core::options::ondemand_agentmanager::OnDemandAgentManagerOptions;
 use couchbase_core::options::query::QueryOptions;
+use couchbase_core::stats::StatsCollector;
+use std::sync::Arc;
 
 use crate::common::default_agent_options::create_default_options;
 use crate::common::helpers::{generate_bytes_value, generate_key};
@@ -42,6 +44,25 @@ fn test_get_cluster_agent() {
             .query(QueryOptions::default().statement("SELECT 1=1".to_string()))
             .await
             .unwrap();
+    });
+}
+
+#[test]
+fn test_agents_share_the_stats_collector() {
+    setup_test(async |config| {
+        let bucket_name = config.bucket.clone();
+        let stats = Arc::new(StatsCollector::new(true));
+        let agent_opts = OnDemandAgentManagerOptions::from(create_default_options(config).await)
+            .stats(stats.clone());
+
+        let mgr = OnDemandAgentManager::new(agent_opts).await.unwrap();
+        assert!(Arc::ptr_eq(mgr.stats(), &stats));
+
+        let cluster_agent = mgr.get_cluster_agent().upgrade().unwrap();
+        assert!(Arc::ptr_eq(cluster_agent.stats(), &stats));
+
+        let bucket_agent = mgr.get_bucket_agent(bucket_name).await.unwrap();
+        assert!(Arc::ptr_eq(bucket_agent.upgrade().unwrap().stats(), &stats));
     });
 }
 

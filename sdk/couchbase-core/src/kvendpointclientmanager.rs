@@ -28,6 +28,7 @@ use crate::memdx::dispatcher::OrphanResponseHandler;
 use crate::memdx::request::PingRequest;
 use crate::memdx::response::PingResponse;
 use crate::results::diagnostics::EndpointDiagnostics;
+use crate::stats::StatsCollector;
 use crate::tracingcomponent::TracingComponent;
 use arc_swap::ArcSwap;
 use futures::future::join_all;
@@ -69,6 +70,7 @@ pub(crate) trait KvEndpointClientManager: Sized + Send + Sync {
     fn get_client_per_endpoint(
         &self,
     ) -> impl Future<Output = error::Result<Vec<Arc<Self::Client>>>> + Send;
+    fn stats(&self) -> &StatsCollector;
     // async fn update_selected_bucket(&self, bucket_name: String);
 }
 
@@ -86,6 +88,7 @@ pub(crate) struct KvEndpointClientManagerOptions {
     pub unsolicited_packet_tx: Option<UnsolicitedPacketSender>,
     pub orphan_handler: Option<OrphanResponseHandler>,
     pub tracing: Arc<TracingComponent>,
+    pub stats: Arc<StatsCollector>,
     /// See `ConnectionLogContext::sdk_shutdown`.
     pub sdk_shutdown: CancellationToken,
 
@@ -129,6 +132,7 @@ where
     unsolicited_packet_tx: Option<UnsolicitedPacketSender>,
     orphan_handler: Option<OrphanResponseHandler>,
     tracing: Arc<TracingComponent>,
+    stats: Arc<StatsCollector>,
     sdk_shutdown: CancellationToken,
 
     slow_state: Arc<Mutex<KvEndpointClientManagerSlowState<P, K>>>,
@@ -164,6 +168,7 @@ where
             unsolicited_packet_tx: opts.unsolicited_packet_tx,
             orphan_handler: opts.orphan_handler,
             tracing: opts.tracing,
+            stats: opts.stats,
             sdk_shutdown: opts.sdk_shutdown,
 
             slow_state: Arc::new(Mutex::new(slow_state)),
@@ -254,6 +259,7 @@ where
                     unsolicited_packet_tx: self.unsolicited_packet_tx.clone(),
                     orphan_handler: self.orphan_handler.clone(),
                     tracing: self.tracing.clone(),
+                    stats: self.stats.clone(),
                     open_reason,
                     sdk_shutdown: self.sdk_shutdown.clone(),
                 })
@@ -362,6 +368,10 @@ where
 
         Ok(clients)
     }
+
+    fn stats(&self) -> &StatsCollector {
+        &self.stats
+    }
 }
 
 impl<P, K> Drop for StdKvEndpointClientManager<P, K>
@@ -380,40 +390,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kvclient::tests::options;
-    use crate::kvclient::StdKvClient;
-    use crate::kvclient_babysitter::StdKvClientBabysitter;
-    use crate::kvclientpool::StdKvClientPool;
-    use crate::memdx::client::Client;
-    use tokio::sync::mpsc;
-
-    type Manager = StdKvEndpointClientManager<
-        StdKvClientPool<StdKvClientBabysitter<StdKvClient<Client>>, StdKvClient<Client>>,
-        StdKvClient<Client>,
-    >;
-
-    async fn new_manager(endpoints: HashMap<String, KvTarget>) -> Manager {
-        let (tx, _rx) = mpsc::channel(1);
-        let client_opts = options(1, tx);
-        Manager::new(KvEndpointClientManagerOptions {
-            id: "test".to_string(),
-            on_close_handler: Arc::new(|_| {}),
-            on_demand_connect: false,
-            num_pool_connections: 1,
-            connect_throttle_period: Duration::from_millis(10),
-            disable_decompression: false,
-            bootstrap_options: client_opts.bootstrap_options,
-            unsolicited_packet_tx: None,
-            orphan_handler: None,
-            tracing: Default::default(),
-            sdk_shutdown: Default::default(),
-            endpoints,
-            authenticator: client_opts.authenticator,
-            selected_bucket: None,
-        })
-        .await
-        .unwrap()
-    }
+    use crate::kv_orchestration::tests::new_manager;
 
     fn is_no_endpoints<T>(res: error::Result<T>) -> bool {
         match res {
@@ -424,7 +401,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_kv_endpoint_is_no_endpoints_available() {
-        let manager = new_manager(HashMap::new()).await;
+        let manager = new_manager(HashMap::new(), &Default::default()).await;
 
         assert!(is_no_endpoints(manager.get_client().await));
         assert!(is_no_endpoints(
