@@ -200,10 +200,10 @@
 //! the logs to the [`log`](https://docs.rs/log) crate instead, so loggers such as `env_logger`
 //! also receive them. Nothing is logged unless the application installs a subscriber or logger.
 //!
-//! SDK logs are what Couchbase Support needs to diagnose most issues, so enable them, at `info`
-//! or at least `warn`, before calling [`Cluster::connect`](cluster::Cluster::connect). For
-//! instance, with [`tracing-subscriber`](https://docs.rs/tracing-subscriber) and its
-//! `env-filter` feature:
+//! SDK logs are what Couchbase Support needs to diagnose most issues, so enable them at `info`
+//! before calling [`Cluster::connect`](cluster::Cluster::connect): the SDK logs its key events,
+//! such as connections and topology changes, at `info`. For instance, with
+//! [`tracing-subscriber`](https://docs.rs/tracing-subscriber) and its `env-filter` feature:
 //!
 //! ```rust,ignore
 //! tracing_subscriber::fmt()
@@ -215,8 +215,9 @@
 //! filter: `RUST_LOG=myapp=debug,couchbase=info` (`couchbase` also covers `couchbase_core`).
 //!
 //! When `Cluster::connect` is first called in a process and no subscriber or logger enables
-//! the SDK's logs, the SDK prints a warning to stderr. Set the
-//! `COUCHBASE_DISABLE_LOGGING_WARNING=1` environment variable to silence it.
+//! the SDK's `info` logs, the SDK prints a warning to stderr. This includes logging that is on
+//! but stops at `warn` or `error`, as `env_logger` and `EnvFilter` do by default without
+//! `RUST_LOG`. Set the `COUCHBASE_DISABLE_LOGGING_WARNING=1` environment variable to silence it.
 //!
 //! # Architecture
 //!
@@ -290,7 +291,9 @@ mod collection_crud;
 pub mod collection_ds;
 pub mod conversational_query;
 pub mod diagnostics;
+mod dns_srv_log;
 pub mod durability_level;
+mod effective_config;
 pub mod error;
 mod error_context;
 pub mod get_replica_strategy;
@@ -299,12 +302,15 @@ mod logging_check;
 pub mod logging_meter;
 pub mod management;
 pub mod mutation_state;
+mod open_clusters;
 pub mod options;
 pub mod results;
 pub mod retry;
+mod risky_config;
 pub mod scope;
 pub mod search;
 pub mod service_type;
+mod startup;
 pub mod subdoc;
 #[cfg(test)]
 mod test_support;
