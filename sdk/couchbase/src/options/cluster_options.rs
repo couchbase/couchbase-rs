@@ -408,7 +408,8 @@ pub struct KvOptions {
     pub enable_server_durations: Option<bool>,
     /// The number of KV connections to open per node.
     pub num_connections: Option<usize>,
-    /// Timeout for establishing a single KV connection.
+    /// Timeout for establishing a single KV connection. It also bounds the TCP connect and TLS
+    /// handshake of HTTP service connections (query, search, analytics, management).
     pub connect_timeout: Option<Duration>,
     /// Throttle timeout applied when many connections are being opened concurrently.
     pub connect_throttle_timeout: Option<Duration>,
@@ -441,7 +442,8 @@ impl KvOptions {
         self
     }
 
-    /// Sets the timeout for establishing a single KV connection.
+    /// Sets the timeout for establishing a single KV connection. It also bounds the TCP connect
+    /// and TLS handshake of HTTP service connections.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = Some(timeout);
         self
