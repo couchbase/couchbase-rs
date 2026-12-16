@@ -55,6 +55,9 @@ use couchbase_core::options::ondemand_agentmanager::OnDemandAgentManagerOptions;
 use couchbase_core::options::orphan_reporter::OrphanReporterConfig;
 use couchbase_core::orphan_reporter::OrphanReporter;
 use couchbase_core::retrybesteffort::BestEffortRetryStrategy;
+use couchbase_core::stats::{
+    PeriodicStatsConfig, PeriodicStatsHandle, PeriodicStatsMode, StatsCollector,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -112,6 +115,8 @@ impl ClusterClient {
         let conn_spec = parse(conn_str.as_ref())?;
         let loggable = crate::startup::loggable_connection_string(conn_str.as_ref(), &conn_spec);
         progress.connection_string = Some(loggable.clone());
+        // Before any DNS SRV lookup, so invalid options fail fast.
+        opts.periodic_stats_options.validate()?;
         let as_given = ConnStrAsGiven {
             rendered: loggable,
             hosts: conn_spec
@@ -298,6 +303,9 @@ struct CouchbaseClusterBackend {
     // every handle derived from it fails with ClusterDropped, and any bucket
     // agent bootstrap still in flight stops and releases the agent manager.
     _drop_guard: ClusterDropGuard,
+    // Dropping it delivers the final, partial interval. It holds the collector weakly, so it
+    // must drop before `agent_manager`, the collector's owner.
+    _stats_reporter: Option<PeriodicStatsHandle>,
     _open_cluster: OpenClusterGuard,
     drop_signal: ClusterDropSignal,
     agent_manager: Arc<OnDemandAgentManager>,
@@ -312,6 +320,7 @@ struct PreparedOptions {
     core_opts: OnDemandAgentManagerOptions,
     max_allowed_instances: usize,
     effective_config: EffectiveConfig,
+    periodic_stats: PeriodicStatsConfig,
     default_retry_strategy: Arc<dyn RetryStrategy>,
     original_tls_options: Option<TlsOptions>,
     original_authenticator: Authenticator,
@@ -331,6 +340,7 @@ impl CouchbaseClusterBackend {
             core_opts,
             max_allowed_instances,
             effective_config,
+            periodic_stats,
             default_retry_strategy,
             original_tls_options,
             original_authenticator,
@@ -356,11 +366,14 @@ impl CouchbaseClusterBackend {
             hosts: &conn_str.hosts,
         });
 
+        // Started before bootstrap, so the first interval covers its connects and attempts.
+        let stats_reporter = PeriodicStatsHandle::start(periodic_stats, &core_opts.stats);
         let mgr = OnDemandAgentManager::new(core_opts).await?;
 
         let (drop_guard, drop_signal) = cluster_drop_signal();
         Ok(Self {
             _drop_guard: drop_guard,
+            _stats_reporter: stats_reporter,
             _open_cluster: open_cluster,
             drop_signal,
             agent_manager: Arc::new(mgr),
@@ -386,7 +399,9 @@ impl CouchbaseClusterBackend {
             .default_retry_strategy
             .unwrap_or_else(|| Arc::new(BestEffortRetryStrategy::default()));
 
+        // The stats header carries the same instance ID as the agents.
         let instance_id = InstanceId::new_random();
+        let periodic_stats = opts.periodic_stats_options.into_config(instance_id)?;
 
         // Taken before the TLS options become the opaque TLS config.
         let tls_snapshot = match &opts.tls_options {
@@ -474,8 +489,14 @@ impl CouchbaseClusterBackend {
                 )
                 .orphan_reporter_handler(orphan_handler)
                 .log_redaction(opts.log_redaction.unwrap_or(false))
-                // Per Cluster, shared by its cluster agent and every bucket agent.
-                .instance_id(instance_id);
+                // Both are per Cluster, shared by its cluster agent and every bucket agent.
+                .instance_id(instance_id)
+                .stats({
+                    let stats =
+                        StatsCollector::new(periodic_stats.mode != PeriodicStatsMode::Disabled);
+                    stats.set_sample_every(periodic_stats.sample_every);
+                    Arc::new(stats)
+                });
 
         Self::merge_options(&mut core_opts, extra_opts)?;
         validate_tcp_keep_alive_time(core_opts.tcp_keep_alive_time)?;
@@ -488,12 +509,14 @@ impl CouchbaseClusterBackend {
             dns_snapshot,
             default_retry_strategy.as_ref(),
             max_allowed_instances,
+            &periodic_stats,
         );
 
         Ok(PreparedOptions {
             core_opts,
             max_allowed_instances,
             effective_config,
+            periodic_stats,
             default_retry_strategy,
             original_tls_options: opts.tls_options,
             original_authenticator,
@@ -724,6 +747,9 @@ fn validate_tcp_keep_alive_time(time: Option<Duration>) -> error::Result<()> {
 mod tests {
     use super::*;
     use crate::authenticator::PasswordAuthenticator;
+    use crate::options::cluster_options::{
+        PeriodicStatsMode as PublicPeriodicStatsMode, PeriodicStatsOptions, PeriodicStatsReport,
+    };
     use serde_json::Value;
 
     fn hosts() -> Vec<Address> {
@@ -755,6 +781,157 @@ mod tests {
         let rendered = prepared.effective_config.to_string();
         let json = serde_json::from_str(&rendered).expect("renders as JSON");
         (rendered, json)
+    }
+
+    #[tokio::test]
+    async fn each_cluster_gets_its_own_enabled_stats_collector() {
+        let a = prepare(false, options(), &[]).core_opts;
+        let b = prepare(false, options(), &[]).core_opts;
+        assert!(a.stats.is_enabled());
+        assert!(!Arc::ptr_eq(&a.stats, &b.stats));
+    }
+
+    fn prepared_stats(stats: PeriodicStatsOptions) -> PreparedOptions {
+        prepare(false, options().periodic_stats_options(stats), &[])
+    }
+
+    #[tokio::test]
+    async fn periodic_stats_default_to_log_with_recording_on() {
+        let prepared = prepared_stats(PeriodicStatsOptions::new());
+        assert_eq!(prepared.periodic_stats.mode, PeriodicStatsMode::Log);
+        assert_eq!(
+            prepared.periodic_stats.instance_id,
+            prepared.core_opts.instance_id
+        );
+        assert!(prepared.core_opts.stats.is_enabled());
+        let handle = PeriodicStatsHandle::start(prepared.periodic_stats, &prepared.core_opts.stats);
+        assert!(handle.is_some());
+    }
+
+    #[tokio::test]
+    async fn disabled_periodic_stats_record_nothing_and_start_no_reporter() {
+        let prepared =
+            prepared_stats(PeriodicStatsOptions::new().mode(PublicPeriodicStatsMode::Disabled));
+        assert_eq!(prepared.periodic_stats.mode, PeriodicStatsMode::Disabled);
+        assert!(!prepared.core_opts.stats.is_enabled());
+        let handle = PeriodicStatsHandle::start(prepared.periodic_stats, &prepared.core_opts.stats);
+        assert!(handle.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_collector_samples_at_the_configured_rate() {
+        let prepared = prepared_stats(PeriodicStatsOptions::new().sample_every(20));
+        assert_eq!(prepared.periodic_stats.sample_every, 20);
+        assert_eq!(prepared.core_opts.stats.sample_every(), 20);
+    }
+
+    #[tokio::test]
+    async fn collect_only_periodic_stats_record_and_keep_the_callback() {
+        let prepared = prepared_stats(
+            PeriodicStatsOptions::new()
+                .mode(PublicPeriodicStatsMode::CollectOnly)
+                .callback(|_| {}),
+        );
+        assert_eq!(prepared.periodic_stats.mode, PeriodicStatsMode::CollectOnly);
+        assert!(prepared.periodic_stats.callback.is_some());
+        assert_eq!(prepared.core_opts.stats.sample_every(), 1);
+        assert!(prepared.core_opts.stats.is_enabled());
+        let handle = PeriodicStatsHandle::start(prepared.periodic_stats, &prepared.core_opts.stats);
+        assert!(handle.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_callback_receives_the_report_through_the_bridge() {
+        let received = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let sink = received.clone();
+        let prepared = prepared_stats(
+            PeriodicStatsOptions::new()
+                .mode(PublicPeriodicStatsMode::CollectOnly)
+                .callback(move |report: &PeriodicStatsReport| {
+                    sink.lock()
+                        .unwrap()
+                        .push((report.text().to_string(), report.json().to_string()));
+                }),
+        );
+        let instance_id = prepared.core_opts.instance_id;
+        let handle = PeriodicStatsHandle::start(prepared.periodic_stats, &prepared.core_opts.stats)
+            .expect("collect only starts a reporter");
+        // The final, partial interval is delivered synchronously on drop.
+        drop(handle);
+
+        let received = received.lock().unwrap();
+        assert_eq!(received.len(), 1, "{received:?}");
+        let (text, json) = &received[0];
+        assert!(
+            text.starts_with(&format!("Periodic stats for instance {instance_id}")),
+            "{text}"
+        );
+        assert!(json.starts_with('{'), "{json}");
+    }
+
+    #[test]
+    fn an_invalid_periodic_stats_interval_fails_connect_with_invalid_argument() {
+        let opts = options()
+            .periodic_stats_options(PeriodicStatsOptions::new().interval(Duration::from_secs(1)));
+        let (kind, lines) = failed_connect("couchbase://127.0.0.1", opts);
+        assert_eq!(kind, "InvalidArgument");
+        let info = crate::test_support::at_level(&lines, "INFO");
+        assert!(
+            info.last()
+                .is_some_and(|l| l.ends_with("with InvalidArgument")),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_redaction)]
+    async fn periodic_stats_settings_are_included() {
+        let (rendered, json) = effective(false, options(), &[]);
+        let stats = &json["periodic_stats"];
+        assert_eq!(stats["mode"], "log", "{rendered}");
+        assert_eq!(stats["interval_ms"], 300000);
+        assert_eq!(stats["sub_windows"], 5);
+        assert_eq!(stats["sample_every"], 1);
+        assert_eq!(stats["breakdown_on_request_errors"], 1);
+        assert_eq!(stats["breakdown_on_request_cancellations"], 10);
+        assert_eq!(stats["breakdown_on_unexpected_disconnects"], 1);
+        assert_eq!(stats["breakdown_on_avg_process_cpu_percent"], 90);
+        assert_eq!(stats["breakdown_on_sdk_delay_ms"], 1000.0);
+        assert_eq!(stats["callback"], false);
+        assert!(stats.get("breakdown_on_request_timeouts").is_none());
+
+        let opts = options().periodic_stats_options(
+            PeriodicStatsOptions::new()
+                .mode(PublicPeriodicStatsMode::CollectOnly)
+                .interval(Duration::from_secs(60))
+                .sub_windows(0)
+                .sample_every(50)
+                .breakdown_on_request_errors(0)
+                .breakdown_on_request_cancellations(4)
+                .breakdown_on_unexpected_disconnects(3)
+                .breakdown_on_avg_process_cpu_percent(75)
+                .breakdown_on_sdk_delay(Duration::from_micros(500))
+                .callback(|_| {}),
+        );
+        let (_, json) = effective(false, opts, &[]);
+        let stats = &json["periodic_stats"];
+        assert_eq!(stats["mode"], "collect_only");
+        assert_eq!(stats["interval_ms"], 60000);
+        assert_eq!(stats["sub_windows"], 0);
+        assert_eq!(stats["sample_every"], 50);
+        assert_eq!(stats["breakdown_on_request_errors"], 0);
+        assert_eq!(stats["breakdown_on_request_cancellations"], 4);
+        assert_eq!(stats["breakdown_on_unexpected_disconnects"], 3);
+        assert_eq!(stats["breakdown_on_avg_process_cpu_percent"], 75);
+        // Sub-millisecond, not truncated to 0 (which would read as off).
+        assert_eq!(stats["breakdown_on_sdk_delay_ms"], 0.5);
+        assert_eq!(stats["callback"], true);
+
+        let opts = options().periodic_stats_options(
+            PeriodicStatsOptions::new().mode(PublicPeriodicStatsMode::Disabled),
+        );
+        let (_, json) = effective(false, opts, &[]);
+        assert_eq!(json["periodic_stats"]["mode"], "disabled");
     }
 
     #[tokio::test]
