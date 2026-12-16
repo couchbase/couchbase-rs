@@ -280,15 +280,11 @@ impl Client {
                                         }
 
                                         let resp = ClientResponse::new(packet, context.context);
-                                        match context.sender.send(Ok(resp)).await {
-                                            Ok(_) => {}
-                                            Err(_) => {
-                                                debug!("Sending response to caller failed: receiver dropped");
-                                                let graceful = opts.closed.load(Ordering::SeqCst) || opts.on_close_cancel.is_cancelled();
-                                                Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.on_read_close_handler, graceful).await;
-                                                return;
-                                            }
-                                        };
+                                        if context.sender.send(Ok(resp)).await.is_err() {
+                                            // A persistent op re-registered above would otherwise stay registered.
+                                            requests.lock().unwrap().remove(&opaque);
+                                            debug!("Response for opaque {} arrived after its caller stopped waiting", not_sensitive(&opaque));
+                                        }
                                     } else if let Some(ref orphan_handler) = opts.orphan_handler {
                                         orphan_handler(
                                             packet,
