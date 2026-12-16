@@ -453,7 +453,7 @@ impl Agent {
             tls_config: state.tls_config.clone(),
             idle_connection_timeout: state.http_idle_connection_timeout,
             max_idle_connections_per_host: state.http_max_idle_connections_per_host,
-            tcp_keep_alive_time: state.tcp_keep_alive_time,
+            tcp_keep_alive_time: Some(state.tcp_keep_alive_time),
         })?);
 
         let err_map_component = Arc::new(ErrMapComponent::new());
