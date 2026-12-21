@@ -23,7 +23,6 @@ use couchbase_core::options::agent::{AgentOptions, SeedConfig};
 use {
     couchbase_core::insecure_certverfier::InsecureCertVerifier, std::sync::Arc,
     tokio_rustls::rustls::crypto::aws_lc_rs::default_provider,
-    tokio_rustls::rustls::crypto::CryptoProvider,
 };
 
 pub async fn create_default_options(config: TestSetupConfig) -> AgentOptions {
@@ -77,9 +76,10 @@ pub async fn create_options_without_bucket(config: TestSetupConfig) -> AgentOpti
 
 #[cfg(feature = "rustls-tls")]
 fn get_rustls_config() -> Arc<tokio_rustls::rustls::ClientConfig> {
-    let _ = CryptoProvider::install_default(default_provider());
     Arc::new(
-        tokio_rustls::rustls::ClientConfig::builder()
+        tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier {}))
             .with_no_client_auth(),
