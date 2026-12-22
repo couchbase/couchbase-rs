@@ -335,6 +335,7 @@ impl CouchbaseClusterBackend {
                 .log_redaction(opts.log_redaction.unwrap_or(false));
 
         Self::merge_options(&mut core_opts, extra_opts)?;
+        validate_tcp_keep_alive_time(core_opts.tcp_keep_alive_time)?;
 
         let mgr = OnDemandAgentManager::new(core_opts).await?;
 
@@ -554,5 +555,61 @@ impl Couchbase2ClusterBackend {
 
     fn bucket(&self, name: String) -> Couchbase2BucketClient {
         Couchbase2BucketClient::new(name)
+    }
+}
+
+/// The keepalive idle time is set on the socket in whole seconds, and Linux rejects zero.
+fn validate_tcp_keep_alive_time(time: Option<Duration>) -> error::Result<()> {
+    if time.is_some_and(|t| t < Duration::from_secs(1)) {
+        return Err(error::Error::invalid_argument(
+            "tcp_keep_alive_time",
+            "must be at least 1 second",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tcp_keep_alive_time_under_a_second_is_rejected() {
+        for time in [Duration::ZERO, Duration::from_millis(500)] {
+            let err = validate_tcp_keep_alive_time(Some(time)).unwrap_err();
+            assert!(matches!(err.kind(), error::ErrorKind::InvalidArgument(_)));
+        }
+        assert!(validate_tcp_keep_alive_time(Some(Duration::from_secs(1))).is_ok());
+        assert!(validate_tcp_keep_alive_time(None).is_ok());
+    }
+
+    // Rejected before any connection is made, so no server is needed.
+    #[tokio::test]
+    async fn connect_rejects_a_tcp_keep_alive_time_under_a_second() {
+        use crate::authenticator::PasswordAuthenticator;
+        use crate::cluster::Cluster;
+
+        let opts = || ClusterOptions::new(PasswordAuthenticator::new("user", "pass").into());
+        for (conn_str, opts) in [
+            (
+                "couchbase://127.0.0.1",
+                opts().tcp_keep_alive_time(Duration::from_millis(500)),
+            ),
+            // The connection string overrides a valid builder value.
+            (
+                "couchbase://127.0.0.1?tcp_keep_alive_time=500",
+                opts().tcp_keep_alive_time(Duration::from_secs(30)),
+            ),
+        ] {
+            let err = Cluster::connect(conn_str, opts)
+                .await
+                .err()
+                .expect(conn_str);
+            assert!(
+                matches!(err.kind(), error::ErrorKind::InvalidArgument(_))
+                    && err.to_string().contains("tcp_keep_alive_time"),
+                "{conn_str}: {err}"
+            );
+        }
     }
 }

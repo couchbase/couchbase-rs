@@ -74,7 +74,8 @@ pub struct ClusterOptions {
     pub compression_mode: Option<CompressionMode>,
     /// TLS configuration. Set this when using `couchbases://` connections.
     pub tls_options: Option<TlsOptions>,
-    /// TCP keep-alive interval.
+    /// How long a connection is idle before the first TCP keep-alive probe. Defaults to 60
+    /// seconds.
     pub tcp_keep_alive_time: Option<Duration>,
     /// Configuration for the cluster map poller.
     pub poller_options: PollerOptions,
@@ -142,7 +143,8 @@ impl ClusterOptions {
         self
     }
 
-    /// Sets the TCP keep-alive interval.
+    /// Sets how long a connection is idle before the first TCP keep-alive probe. Must be at
+    /// least 1 second.
     pub fn tcp_keep_alive_time(mut self, val: Duration) -> Self {
         self.tcp_keep_alive_time = Some(val);
         self
