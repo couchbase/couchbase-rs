@@ -702,8 +702,9 @@ impl From<couchbase_core::error::Error> for Error {
                 kind: Box::new(ErrorKind::ReplicaIndexOutOfBounds),
                 context: Box::new(None),
             },
+            // Core raises this only when no KV endpoint can take the request.
             couchbase_core::error::ErrorKind::NoEndpointsAvailable => Error {
-                kind: Box::new(ErrorKind::OtherFailure(value.to_string())),
+                kind: Box::new(ErrorKind::ServiceNotAvailable(ServiceType::KV)),
                 context: Box::new(None),
             },
             couchbase_core::error::ErrorKind::Shutdown => Error {
@@ -827,8 +828,9 @@ impl From<&couchbase_core::error::MemdxError> for Error {
                 let kind = ErrorKind::OtherFailure(value.to_string());
                 (kind, None)
             }
-            couchbase_core::memdx::error::ErrorKind::Cancelled(_) => {
-                let kind = ErrorKind::OtherFailure(value.to_string());
+            couchbase_core::memdx::error::ErrorKind::Cancelled(cancel) => {
+                let kind = cancelled_kind(cancel)
+                    .unwrap_or_else(|| ErrorKind::OtherFailure(value.to_string()));
                 (kind, None)
             }
             couchbase_core::memdx::error::ErrorKind::ConnectionFailed { .. } => {
@@ -890,6 +892,19 @@ impl From<&couchbase_core::error::MemdxError> for Error {
             kind: Box::new(kind),
             context: Box::new(Some(context)),
         }
+    }
+}
+
+/// `RequestCanceled` for a request cancelled in flight, e.g. because its connection closed.
+fn cancelled_kind(
+    cancel: &couchbase_core::memdx::error::CancellationErrorKind,
+) -> Option<ErrorKind> {
+    use couchbase_core::memdx::error::CancellationErrorKind;
+    match cancel {
+        CancellationErrorKind::ClosedInFlight | CancellationErrorKind::RequestCancelled => {
+            Some(ErrorKind::RequestCanceled)
+        }
+        _ => None,
     }
 }
 
@@ -1391,5 +1406,41 @@ impl From<couchbase_connstr::error::Error> for Error {
             kind: Box::new(kind),
             context: Box::new(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from_memdx(kind: couchbase_core::memdx::error::ErrorKind) -> Error {
+        let memdx = couchbase_core::memdx::error::Error::from(kind);
+        Error::from(&couchbase_core::error::MemdxError::new(memdx))
+    }
+
+    #[test]
+    fn memdx_cancellations_convert_to_request_canceled() {
+        use couchbase_core::memdx::error::{CancellationErrorKind, ErrorKind as MemdxKind};
+        for cancel in [
+            CancellationErrorKind::ClosedInFlight,
+            CancellationErrorKind::RequestCancelled,
+        ] {
+            assert_eq!(
+                from_memdx(MemdxKind::Cancelled(cancel)).kind(),
+                &ErrorKind::RequestCanceled
+            );
+        }
+        assert!(matches!(
+            from_memdx(MemdxKind::Cancelled(CancellationErrorKind::Timeout)).kind(),
+            ErrorKind::OtherFailure(_)
+        ));
+    }
+
+    #[test]
+    fn no_endpoints_is_kv_service_not_available() {
+        let err = Error::from(couchbase_core::error::Error::from(
+            couchbase_core::error::ErrorKind::NoEndpointsAvailable,
+        ));
+        assert_eq!(err.kind(), &ErrorKind::ServiceNotAvailable(ServiceType::KV));
     }
 }

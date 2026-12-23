@@ -218,6 +218,8 @@ pub enum ErrorKind {
         requested_replica: u32,
         num_servers: usize,
     },
+    /// KV only (HTTP services raise `ServiceNotAvailable`); the couchbase crate maps it to
+    /// `ServiceNotAvailable(KV)`.
     NoEndpointsAvailable,
     Shutdown,
     NoBucket,
@@ -419,7 +421,7 @@ impl Deref for MemdxError {
 }
 
 impl MemdxError {
-    pub(crate) fn new(source: memdx::error::Error) -> Self {
+    pub fn new(source: memdx::error::Error) -> Self {
         Self {
             inner: Box::new(InnerMemdxError {
                 source,
