@@ -104,6 +104,18 @@ impl PerformerService for Performer {
             sdk::Caps::SdkSearchCustomScriptQueries,
             sdk::Caps::SdkSubdocIncreasedMaxPaths,
             sdk::Caps::SdkConversationalQuery,
+            // Not HTTP_CONNECTIONS: reqwest pools connections internally, so the SDK takes the
+            // RFC's platform HTTP client exemption. Not APP_TELEMETRY: the SDK has none.
+            sdk::Caps::SdkSupportabilityRfc87TopologyLogging,
+            sdk::Caps::SdkSupportabilityRfc87CredentialsNotLogged,
+            sdk::Caps::SdkSupportabilityRfc87StartupLogging,
+            sdk::Caps::SdkSupportabilityRfc87MultipleClustersWarning,
+            sdk::Caps::SdkSupportabilityRfc87NetworkSelection,
+            sdk::Caps::SdkSupportabilityRfc87DnsSrv,
+            sdk::Caps::SdkSupportabilityRfc87KvConnections,
+            sdk::Caps::SdkSupportabilityRfc87AuthFailures,
+            sdk::Caps::SdkSupportabilityRfc87CredentialUpdates,
+            sdk::Caps::SdkSupportabilityRfc87PeriodicStats,
         ]
         .into_iter()
         .map(|c| c.into())
