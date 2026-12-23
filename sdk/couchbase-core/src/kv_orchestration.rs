@@ -40,7 +40,10 @@ where
                 if let Some(memdx_err) = e.is_memdx_error() {
                     if memdx_err.is_dispatch_error() {
                         // this was a dispatch error, so we can just try with
-                        // a different client instead...
+                        // a different client instead. Yield first: this path can fail without
+                        // ever returning Pending (e.g. a client whose read loop has closed), and
+                        // the pool only replaces that client once its background task runs.
+                        tokio::task::yield_now().await;
                         continue;
                     }
                 }
@@ -70,7 +73,10 @@ where
                 if let Some(memdx_err) = e.is_memdx_error() {
                     if memdx_err.is_dispatch_error() {
                         // this was a dispatch error, so we can just try with
-                        // a different client instead...
+                        // a different client instead. Yield first: this path can fail without
+                        // ever returning Pending (e.g. a client whose read loop has closed), and
+                        // the pool only replaces that client once its background task runs.
+                        tokio::task::yield_now().await;
                         continue;
                     }
                 }

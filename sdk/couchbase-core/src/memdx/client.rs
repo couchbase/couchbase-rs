@@ -125,6 +125,7 @@ struct ReadLoopOptions {
     pub local_addr: SocketAddr,
     pub peer_addr: SocketAddr,
     pub closed: Arc<AtomicBool>,
+    pub read_loop_closed: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -152,6 +153,9 @@ pub struct Client {
     peer_addr: SocketAddr,
 
     closed: Arc<AtomicBool>,
+    // Set once the read loop has exited, before the opaque map is drained. Any op registered
+    // after that point would never be resolved, so dispatch checks this flag and fails fast.
+    read_loop_closed: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -189,11 +193,15 @@ impl Client {
         client_id: &str,
         stream: FramedRead<ReadHalf<Box<dyn Stream>>, KeyValueCodec>,
         opaque_map: Arc<std::sync::Mutex<OpaqueMap>>,
+        read_loop_closed: Arc<AtomicBool>,
         on_read_loop_close: OnReadLoopCloseHandler,
         graceful: bool,
     ) {
         drop(stream);
 
+        // This must be set before draining: dispatch registers its handler and then checks this
+        // flag, so every op is either drained here or rejected by dispatch.
+        read_loop_closed.store(true, Ordering::SeqCst);
         Self::drain_opaque_map(opaque_map).await;
 
         // If the client is being shut down, the receiver may have already been dropped
@@ -213,7 +221,7 @@ impl Client {
         loop {
             select! {
                 (_) = opts.on_close_cancel.cancelled() => {
-                    Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.on_read_close_handler, true).await;
+                    Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.read_loop_closed, opts.on_read_close_handler, true).await;
                     return;
                 },
                 (next) = stream.next() => {
@@ -285,7 +293,7 @@ impl Client {
                                             Err(_) => {
                                                 debug!("Sending response to caller failed: receiver dropped");
                                                 let graceful = opts.closed.load(Ordering::SeqCst) || opts.on_close_cancel.is_cancelled();
-                                                Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.on_read_close_handler, graceful).await;
+                                                Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.read_loop_closed, opts.on_read_close_handler, graceful).await;
                                                 return;
                                             }
                                         };
@@ -304,14 +312,14 @@ impl Client {
                                 Err(e) => {
                                     warn!("{} failed to read frame {}", opts.client_id, user_data(&e));
                                     let graceful = opts.closed.load(Ordering::SeqCst) || opts.on_close_cancel.is_cancelled();
-                                    Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.on_read_close_handler, graceful).await;
+                                    Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.read_loop_closed, opts.on_read_close_handler, graceful).await;
                                     return;
                                 }
                             }
                         }
                         None => {
                             let graceful = opts.closed.load(Ordering::SeqCst) || opts.on_close_cancel.is_cancelled();
-                            Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.on_read_close_handler, graceful).await;
+                            Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.read_loop_closed, opts.on_read_close_handler, graceful).await;
                             return;
                         }
                     }
@@ -382,6 +390,9 @@ impl Dispatcher for Client {
         let closed = Arc::new(AtomicBool::new(false));
         let read_closed = Arc::clone(&closed);
 
+        let read_loop_closed = Arc::new(AtomicBool::new(false));
+        let read_read_loop_closed = Arc::clone(&read_loop_closed);
+
         tokio::spawn(async move {
             Client::read_loop(
                 reader,
@@ -396,6 +407,7 @@ impl Dispatcher for Client {
                     local_addr,
                     peer_addr,
                     closed: read_closed,
+                    read_loop_closed: read_read_loop_closed,
                 },
             )
             .await;
@@ -414,6 +426,7 @@ impl Dispatcher for Client {
             peer_addr,
 
             closed,
+            read_loop_closed,
         }
     }
 
@@ -436,6 +449,24 @@ impl Dispatcher for Client {
         // dropped before we successfully construct a ClientPendingOp (which takes over
         // cleanup responsibility via its own Drop impl).
         let mut opaque_guard = DispatchOpaqueGuard::new(opaque, self.opaque_map.clone());
+
+        // If the connection has already been closed then the opaque map has been (or is being)
+        // drained, and nothing would ever resolve this op. A write could still succeed (e.g. when
+        // the peer has only half-closed the socket), so we must not rely on it failing.
+        // This check must come after register_handler, see on_read_loop_close.
+        if self.read_loop_closed.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst) {
+            debug!(
+                "{} not writing packet {} {}: connection closed",
+                self.client_id, opaque, op_code
+            );
+
+            // opaque_guard will remove the entry from the opaque map when dropped.
+            return Err(Error::new_dispatch_error(
+                opaque,
+                op_code,
+                Box::new(Error::new_message_error("connection closed")),
+            ));
+        }
 
         trace!(
             "Writing request on {}. Opcode={}. Opaque={}",
@@ -501,5 +532,166 @@ impl Dispatcher for Client {
 impl Drop for Client {
     fn drop(&mut self) {
         info!("Dropping client {}", self.client_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address::Address;
+    use crate::memdx::auth_mechanism::AuthMechanism;
+    use crate::memdx::connection::{ConnectOptions, TcpConnection};
+    use crate::memdx::op_auth_saslauto::{Credentials, SASLAuthAutoOptions};
+    use crate::memdx::op_bootstrap::{BootstrapOptions, OpBootstrap};
+    use crate::memdx::ops_core::OpsCore;
+    use crate::memdx::request::{GetErrorMapRequest, HelloRequest};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::{timeout, Instant};
+
+    #[derive(Clone, Copy)]
+    enum PeerBehaviour {
+        // Closes its write half (sends FIN) but keeps the socket open and keeps reading,
+        // so writes from the client keep succeeding. This is what a proxy that turns a
+        // RST into a FIN looks like to the client.
+        HalfClose,
+        // Reads everything and never responds.
+        Silent,
+    }
+
+    async fn start_peer(behaviour: PeerBehaviour) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            if let PeerBehaviour::HalfClose = behaviour {
+                sock.shutdown().await.unwrap();
+            }
+
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = sock.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        port
+    }
+
+    async fn connect(port: u16) -> (Client, oneshot::Receiver<()>) {
+        let conn = TcpConnection::connect(
+            Address {
+                host: "127.0.0.1".to_string(),
+                port,
+            },
+            ConnectOptions {
+                deadline: Instant::now() + Duration::from_secs(5),
+                tcp_keep_alive_time: Duration::from_secs(60),
+            },
+        )
+        .await
+        .unwrap();
+
+        let (close_tx, close_rx) = oneshot::channel();
+        let client = Client::new(
+            ConnectionType::Tcp(conn),
+            DispatcherOptions {
+                unsolicited_packet_handler: Arc::new(|_| Box::pin(async {})),
+                orphan_handler: None,
+                on_read_close_tx: close_tx,
+                disable_decompression: false,
+                id: Uuid::new_v4().to_string(),
+            },
+        );
+
+        (client, close_rx)
+    }
+
+    fn bootstrap_opts(deadline: Instant) -> BootstrapOptions {
+        BootstrapOptions {
+            hello: Some(HelloRequest {
+                client_name: b"test".to_vec(),
+                requested_features: vec![],
+            }),
+            get_error_map: Some(GetErrorMapRequest { version: 2 }),
+            auth: Some(SASLAuthAutoOptions {
+                credentials: Credentials::UserPass {
+                    username: "user".to_string(),
+                    password: "pass".to_string(),
+                },
+                enabled_mechs: vec![AuthMechanism::ScramSha512],
+            }),
+            select_bucket: None,
+            deadline,
+            get_cluster_config: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_after_read_loop_closed_fails_fast() {
+        let port = start_peer(PeerBehaviour::HalfClose).await;
+        let (client, close_rx) = connect(port).await;
+
+        timeout(Duration::from_secs(5), close_rx)
+            .await
+            .expect("read loop should close after peer FIN")
+            .unwrap();
+
+        let res = timeout(
+            Duration::from_secs(5),
+            client.dispatch(RequestPacket::new(Magic::Req, OpCode::Noop, 0), false, None),
+        )
+        .await
+        .expect("dispatch should not block");
+
+        let Err(err) = res else {
+            panic!("dispatch on a closed client must fail");
+        };
+        assert!(err.is_dispatch_error(), "unexpected error: {err}");
+        assert!(
+            client.opaque_map.lock().unwrap().is_empty(),
+            "rejected op must not leak its opaque map entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_against_half_closed_peer_fails_before_deadline() {
+        let port = start_peer(PeerBehaviour::HalfClose).await;
+        let (client, _close_rx) = connect(port).await;
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let res = timeout(
+            Duration::from_secs(10),
+            OpBootstrap::bootstrap(OpsCore {}, &client, bootstrap_opts(deadline)),
+        )
+        .await
+        .expect("bootstrap must not hang on a half-closed connection");
+
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn sasl_list_mechs_respects_bootstrap_deadline() {
+        let port = start_peer(PeerBehaviour::Silent).await;
+        let (client, _close_rx) = connect(port).await;
+
+        let mut opts = bootstrap_opts(Instant::now() + Duration::from_millis(500));
+        opts.hello = None;
+        opts.get_error_map = None;
+
+        let res = timeout(
+            Duration::from_secs(10),
+            OpBootstrap::bootstrap(OpsCore {}, &client, opts),
+        )
+        .await
+        .expect("SASL list mechs must be bound by the bootstrap deadline");
+
+        let Err(err) = res else {
+            panic!("bootstrap against a silent peer must fail");
+        };
+        assert!(err.is_cancellation_error(), "unexpected error: {err}");
     }
 }
