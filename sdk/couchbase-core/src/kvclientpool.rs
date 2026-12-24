@@ -44,6 +44,7 @@ use crate::memdx::dispatcher::{Dispatcher, OrphanResponseHandler, UnsolicitedPac
 use crate::memdx::request::PingRequest;
 use crate::memdx::response::PingResponse;
 use crate::results::diagnostics::EndpointDiagnostics;
+use crate::stats::StatsCollector;
 use crate::tracingcomponent::TracingComponent;
 use arc_swap::ArcSwap;
 use futures::executor::block_on;
@@ -90,6 +91,7 @@ pub(crate) struct KvClientPoolOptions {
     pub unsolicited_packet_tx: Option<UnsolicitedPacketSender>,
     pub orphan_handler: Option<OrphanResponseHandler>,
     pub tracing: Arc<TracingComponent>,
+    pub stats: Arc<StatsCollector>,
     pub open_reason: OpenReason,
     /// See `ConnectionLogContext::sdk_shutdown`.
     pub sdk_shutdown: CancellationToken,
@@ -182,6 +184,7 @@ where
                     auth: opts.auth.clone(),
                     selected_bucket: opts.selected_bucket.clone(),
                     tracing: opts.tracing.clone(),
+                    stats: opts.stats.clone(),
                     open_reason: opts.open_reason,
                     sdk_shutdown: opts.sdk_shutdown.clone(),
                 });

@@ -53,7 +53,7 @@ impl BinaryCollection {
             .await;
         let result = self
             .core_kv_client
-            .append(id.as_ref(), value, options)
+            .append(id.as_ref(), value, options, ctx.request_timings())
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -84,7 +84,7 @@ impl BinaryCollection {
             .await;
         let result = self
             .core_kv_client
-            .prepend(id.as_ref(), value, options)
+            .prepend(id.as_ref(), value, options, ctx.request_timings())
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -115,7 +115,7 @@ impl BinaryCollection {
             .await;
         let result = self
             .core_kv_client
-            .increment(id.as_ref(), options)
+            .increment(id.as_ref(), options, ctx.request_timings())
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());
@@ -147,7 +147,7 @@ impl BinaryCollection {
             .await;
         let result = self
             .core_kv_client
-            .decrement(id.as_ref(), options)
+            .decrement(id.as_ref(), options, ctx.request_timings())
             .instrument(ctx.span().clone())
             .await;
         ctx.end_operation(result.as_ref().err());

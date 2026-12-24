@@ -37,6 +37,7 @@ use crate::subdoc::lookup_in_specs::{GetSpecOptions, LookupInSpec};
 use crate::subdoc::mutate_in_specs::MutateInSpec;
 use chrono::{DateTime, Utc};
 use couchbase_core::memdx::subdoc::{reorder_subdoc_ops, MutateInOp, SubdocDocFlag};
+use couchbase_core::stats::RequestTimings;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -113,8 +114,9 @@ impl CouchbaseCoreKvClient {
         value: &[u8],
         flags: u32,
         options: UpsertOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -133,6 +135,7 @@ impl CouchbaseCoreKvClient {
                     options.durability_level,
                 ))
                 .retry_strategy(retry)
+                .request_timings(timings)
                 .preserve_expiry(options.preserve_expiry),
             )
             .await?;
@@ -151,8 +154,9 @@ impl CouchbaseCoreKvClient {
         value: &[u8],
         flags: u32,
         options: InsertOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -169,7 +173,8 @@ impl CouchbaseCoreKvClient {
                 .durability_level(parse_optional_durability_level_to_memdx(
                     options.durability_level,
                 ))
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
@@ -187,8 +192,9 @@ impl CouchbaseCoreKvClient {
         value: &[u8],
         flags: u32,
         options: ReplaceOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -206,6 +212,7 @@ impl CouchbaseCoreKvClient {
                     options.durability_level,
                 ))
                 .retry_strategy(retry)
+                .request_timings(timings)
                 .preserve_expiry(options.preserve_expiry)
                 .cas(options.cas),
             )
@@ -219,8 +226,13 @@ impl CouchbaseCoreKvClient {
         })
     }
 
-    pub async fn remove(&self, id: &str, options: RemoveOptions) -> error::Result<MutationResult> {
-        let agent = self.agent_provider.get_agent().await;
+    pub async fn remove(
+        &self,
+        id: &str,
+        options: RemoveOptions,
+        timings: Option<&RequestTimings>,
+    ) -> error::Result<MutationResult> {
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -235,6 +247,7 @@ impl CouchbaseCoreKvClient {
                     options.durability_level,
                 ))
                 .retry_strategy(retry)
+                .request_timings(timings)
                 .cas(options.cas),
             )
             .await?;
@@ -247,11 +260,16 @@ impl CouchbaseCoreKvClient {
         })
     }
 
-    pub async fn get(&self, id: &str, options: GetOptions) -> error::Result<GetResult> {
+    pub async fn get(
+        &self,
+        id: &str,
+        options: GetOptions,
+        timings: Option<&RequestTimings>,
+    ) -> error::Result<GetResult> {
         if options.expiry.is_some() || options.projections.is_some() {
-            self.get_with_projections(id, options).await
+            self.get_with_projections(id, options, timings).await
         } else {
-            self.get_direct(id, options).await
+            self.get_direct(id, options, timings).await
         }
     }
 
@@ -260,8 +278,9 @@ impl CouchbaseCoreKvClient {
         id: &str,
         strategy: GetReplicaStrategy,
         options: GetReplicaOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<GetReplicaResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let agent = CouchbaseAgentProvider::upgrade_agent(agent)?;
         let retry = options
             .retry_strategy
@@ -284,15 +303,21 @@ impl CouchbaseCoreKvClient {
                     &self.collection_name,
                     core_strategy,
                 )
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
         Ok(res.into())
     }
 
-    async fn get_direct(&self, id: &str, options: GetOptions) -> error::Result<GetResult> {
-        let agent = self.agent_provider.get_agent().await;
+    async fn get_direct(
+        &self,
+        id: &str,
+        options: GetOptions,
+        timings: Option<&RequestTimings>,
+    ) -> error::Result<GetResult> {
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -303,7 +328,8 @@ impl CouchbaseCoreKvClient {
                     &self.scope_name,
                     &self.collection_name,
                 )
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
@@ -314,6 +340,7 @@ impl CouchbaseCoreKvClient {
         &self,
         id: &str,
         options: GetOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<GetResult> {
         let mut num_lookups = options.projections.as_deref().map_or(0, |p| p.len());
         let mut with_flags = false;
@@ -357,7 +384,9 @@ impl CouchbaseCoreKvClient {
             }
         }
 
-        let mut res = self.lookup_in(id, &specs, LookupInOptions::new()).await?;
+        let mut res = self
+            .lookup_in(id, &specs, LookupInOptions::new(), timings)
+            .await?;
         let mut expires_at = None;
         let mut flags: u32 = 0;
 
@@ -396,8 +425,13 @@ impl CouchbaseCoreKvClient {
         })
     }
 
-    pub async fn exists(&self, id: &str, options: ExistsOptions) -> error::Result<ExistsResult> {
-        let agent = self.agent_provider.get_agent().await;
+    pub async fn exists(
+        &self,
+        id: &str,
+        options: ExistsOptions,
+        timings: Option<&RequestTimings>,
+    ) -> error::Result<ExistsResult> {
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -408,7 +442,8 @@ impl CouchbaseCoreKvClient {
                     &self.scope_name,
                     &self.collection_name,
                 )
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
@@ -420,8 +455,9 @@ impl CouchbaseCoreKvClient {
         id: &str,
         expiry: Duration,
         options: GetAndTouchOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<GetResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -433,7 +469,8 @@ impl CouchbaseCoreKvClient {
                     &self.collection_name,
                     Self::expiry_to_seconds(expiry)?,
                 )
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
@@ -445,8 +482,9 @@ impl CouchbaseCoreKvClient {
         id: &str,
         lock_time: Duration,
         options: GetAndLockOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<GetResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -458,15 +496,22 @@ impl CouchbaseCoreKvClient {
                     &self.collection_name,
                     lock_time.as_secs() as u32,
                 )
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
         Ok(res.into())
     }
 
-    pub async fn unlock(&self, id: &str, cas: u64, options: UnlockOptions) -> error::Result<()> {
-        let agent = self.agent_provider.get_agent().await;
+    pub async fn unlock(
+        &self,
+        id: &str,
+        cas: u64,
+        options: UnlockOptions,
+        timings: Option<&RequestTimings>,
+    ) -> error::Result<()> {
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -478,7 +523,8 @@ impl CouchbaseCoreKvClient {
                     &self.collection_name,
                     cas,
                 )
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
@@ -490,8 +536,9 @@ impl CouchbaseCoreKvClient {
         id: &str,
         expiry: Duration,
         options: TouchOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<TouchResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -503,7 +550,8 @@ impl CouchbaseCoreKvClient {
                     &self.collection_name,
                     Self::expiry_to_seconds(expiry)?,
                 )
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
@@ -515,8 +563,9 @@ impl CouchbaseCoreKvClient {
         id: &str,
         value: &[u8],
         options: AppendOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -532,7 +581,8 @@ impl CouchbaseCoreKvClient {
                 .durability_level(parse_optional_durability_level_to_memdx(
                     options.durability_level,
                 ))
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
@@ -549,8 +599,9 @@ impl CouchbaseCoreKvClient {
         id: &str,
         value: &[u8],
         options: PrependOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -566,7 +617,8 @@ impl CouchbaseCoreKvClient {
                     options.durability_level,
                 ))
                 .cas(options.cas)
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
@@ -582,8 +634,9 @@ impl CouchbaseCoreKvClient {
         &self,
         id: &str,
         options: IncrementOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<CounterResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -599,6 +652,7 @@ impl CouchbaseCoreKvClient {
                     options.durability_level,
                 ))
                 .retry_strategy(retry)
+                .request_timings(timings)
                 .expiry(options.expiry.map(Self::expiry_to_seconds).transpose()?)
                 .initial(options.initial),
             )
@@ -617,8 +671,9 @@ impl CouchbaseCoreKvClient {
         &self,
         id: &str,
         options: DecrementOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<CounterResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let retry = options
             .retry_strategy
             .unwrap_or_else(|| self.default_retry_strategy.clone());
@@ -634,6 +689,7 @@ impl CouchbaseCoreKvClient {
                     options.durability_level,
                 ))
                 .retry_strategy(retry)
+                .request_timings(timings)
                 .expiry(options.expiry.map(Self::expiry_to_seconds).transpose()?)
                 .initial(options.initial),
             )
@@ -653,8 +709,9 @@ impl CouchbaseCoreKvClient {
         id: &str,
         specs: &[LookupInSpec],
         options: LookupInOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<LookupInResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let (ordered_specs, op_indexes) = reorder_subdoc_ops(specs);
         let retry = options
             .retry_strategy
@@ -678,7 +735,8 @@ impl CouchbaseCoreKvClient {
                     }
                     flags
                 })
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 
@@ -705,8 +763,9 @@ impl CouchbaseCoreKvClient {
         id: &str,
         specs: &[MutateInSpec],
         options: MutateInOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutateInResult> {
-        let agent = self.agent_provider.get_agent().await;
+        let agent = self.agent_provider.get_agent_timed(timings).await;
         let (ordered_specs, op_indexes) = reorder_subdoc_ops(specs);
         let retry = options
             .retry_strategy
@@ -738,7 +797,8 @@ impl CouchbaseCoreKvClient {
                 .preserve_expiry(options.preserve_expiry)
                 .expiry(options.expiry.map(Self::expiry_to_seconds).transpose()?)
                 .cas(options.cas)
-                .retry_strategy(retry),
+                .retry_strategy(retry)
+                .request_timings(timings),
             )
             .await?;
 

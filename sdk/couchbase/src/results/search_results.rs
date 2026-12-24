@@ -18,6 +18,7 @@
 
 //! Result types for Full-Text Search operations.
 
+use crate::clients::tracing_client::StreamErrorCounter;
 use crate::error;
 use chrono::{DateTime, FixedOffset};
 use couchbase_core::results::search::SearchResultStream;
@@ -66,6 +67,7 @@ use std::time::Duration;
 /// ```
 pub struct SearchResult {
     wrapped: SearchResultStream,
+    stream_errors: Option<StreamErrorCounter>,
 }
 
 /// Performance metrics for a search query.
@@ -358,12 +360,24 @@ impl From<ResultHit> for SearchRow {
 
 impl From<SearchResultStream> for SearchResult {
     fn from(wrapped: SearchResultStream) -> Self {
-        Self { wrapped }
+        Self {
+            wrapped,
+            stream_errors: None,
+        }
+    }
+}
+
+impl SearchResult {
+    /// Counts an error read from the rows in the periodic stats.
+    pub(crate) fn count_stream_errors(mut self, counter: Option<StreamErrorCounter>) -> Self {
+        self.stream_errors = counter;
+        self
     }
 }
 
 struct SearchRows<'a> {
     wrapped: &'a mut SearchResultStream,
+    stream_errors: &'a mut Option<StreamErrorCounter>,
 }
 
 impl Stream for SearchRows<'_> {
@@ -372,7 +386,11 @@ impl Stream for SearchRows<'_> {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let row = match self.wrapped.poll_next_unpin(cx) {
             Poll::Ready(Some(Ok(row))) => row,
-            Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e.into()))),
+            Poll::Ready(Some(Err(e))) => {
+                let e = error::Error::from(e);
+                StreamErrorCounter::record(self.stream_errors, &e);
+                return Poll::Ready(Some(Err(e)));
+            }
             Poll::Ready(None) => return Poll::Ready(None),
             Poll::Pending => return Poll::Pending,
         };
@@ -396,6 +414,7 @@ impl SearchResult {
     pub fn rows(&mut self) -> impl Stream<Item = error::Result<SearchRow>> + '_ {
         SearchRows {
             wrapped: &mut self.wrapped,
+            stream_errors: &mut self.stream_errors,
         }
     }
 

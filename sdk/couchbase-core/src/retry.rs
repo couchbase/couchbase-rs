@@ -28,6 +28,7 @@ use crate::error::{Error, ErrorKind};
 use crate::memdx::error::ErrorKind::{Cancelled, Dispatch, Resource, Server};
 use crate::memdx::error::{CancellationErrorKind, ServerError, ServerErrorKind};
 use crate::retryfailfast::FailFastRetryStrategy;
+use crate::stats::{request_scope, Phase, RequestTimings, StatsCollector};
 use crate::tracingcomponent::SPAN_ATTRIB_RETRIES;
 use crate::{analyticsx, error, httpx, mgmtx, queryx, searchx};
 use async_trait::async_trait;
@@ -237,7 +238,8 @@ impl RetryRequest {
         }
     }
 
-    pub(crate) fn add_retry_attempt(&mut self, reason: RetryReason) {
+    pub(crate) fn add_retry_attempt(&mut self, reason: RetryReason, stats: &StatsCollector) {
+        stats.record_retry(reason);
         self.retry_attempts += 1;
         tracing::Span::current().record(SPAN_ATTRIB_RETRIES, self.retry_attempts);
         self.retry_reasons.insert(reason);
@@ -276,11 +278,25 @@ impl Display for RetryRequest {
 
 pub struct RetryManager {
     err_map_component: Arc<ErrMapComponent>,
+    stats: Arc<StatsCollector>,
 }
 
 impl RetryManager {
-    pub fn new(err_map_component: Arc<ErrMapComponent>) -> Self {
-        Self { err_map_component }
+    pub fn new(err_map_component: Arc<ErrMapComponent>, stats: Arc<StatsCollector>) -> Self {
+        Self {
+            err_map_component,
+            stats,
+        }
+    }
+
+    /// Sleeps, counted as waiting on retry in the periodic stats.
+    pub(crate) async fn backoff(&self, duration: Duration) {
+        let _waiting = self.stats.retry_wait();
+        sleep(duration).await;
+    }
+
+    pub(crate) fn stats(&self) -> &StatsCollector {
+        &self.stats
     }
 
     pub async fn maybe_retry(
@@ -290,7 +306,7 @@ impl RetryManager {
         reason: RetryReason,
     ) -> Option<Duration> {
         if reason.always_retry() {
-            request.add_retry_attempt(reason);
+            request.add_retry_attempt(reason, &self.stats);
             let backoff = controlled_backoff(request.retry_attempts);
 
             return Some(backoff);
@@ -299,7 +315,7 @@ impl RetryManager {
         let action = strategy.retry_after(request, &reason);
 
         if let Some(a) = action {
-            request.add_retry_attempt(reason);
+            request.add_retry_attempt(reason, &self.stats);
 
             return Some(a.duration);
         }
@@ -334,30 +350,84 @@ pub(crate) async fn retry_after_error(
     None
 }
 
+/// An HTTP request's retry loop: one request for the periodic stats, its phases timed by the
+/// request scope.
 pub(crate) async fn orchestrate_retries<Fut, Resp>(
     rs: Arc<RetryManager>,
     strategy: Arc<dyn RetryStrategy>,
-    mut retry_info: RetryRequest,
+    retry_info: RetryRequest,
     operation: impl Fn() -> Fut + Send + Sync,
 ) -> error::Result<Resp>
 where
     Fut: Future<Output = error::Result<Resp>> + Send,
     Resp: Send,
 {
-    loop {
-        let mut err = match operation().await {
-            Ok(r) => {
-                return Ok(r);
+    orchestrate(rs, strategy, retry_info, None, true, operation).await
+}
+
+/// A KV request's retry loop: backoffs go to `timings`' `retry` phase, the rest is the
+/// caller's to time.
+pub(crate) async fn orchestrate_retries_timed<Fut, Resp>(
+    rs: Arc<RetryManager>,
+    strategy: Arc<dyn RetryStrategy>,
+    retry_info: RetryRequest,
+    timings: Option<&RequestTimings>,
+    operation: impl Fn() -> Fut + Send + Sync,
+) -> error::Result<Resp>
+where
+    Fut: Future<Output = error::Result<Resp>> + Send,
+    Resp: Send,
+{
+    orchestrate(rs, strategy, retry_info, timings, false, operation).await
+}
+
+async fn orchestrate<Fut, Resp>(
+    rs: Arc<RetryManager>,
+    strategy: Arc<dyn RetryStrategy>,
+    mut retry_info: RetryRequest,
+    timings: Option<&RequestTimings>,
+    http: bool,
+    operation: impl Fn() -> Fut + Send + Sync,
+) -> error::Result<Resp>
+where
+    Fut: Future<Output = error::Result<Resp>> + Send,
+    Resp: Send,
+{
+    // One request across its retries: in flight throughout, sampled once.
+    let stats = rs.stats.clone();
+    let request = async {
+        loop {
+            request_scope::next_attempt();
+            let mut err = match operation().await {
+                Ok(r) => {
+                    return Ok(r);
+                }
+                Err(e) => e,
+            };
+
+            if let Some(duration) =
+                retry_after_error(&rs, &strategy, &mut retry_info, &mut err).await
+            {
+                // In flight while it waits, even if a response (now read) had taken its count.
+                request_scope::next_attempt();
+                match timings {
+                    Some(timings) => {
+                        let start = std::time::Instant::now();
+                        rs.backoff(duration).await;
+                        timings.add(Phase::Retry, start.elapsed());
+                    }
+                    None => request_scope::retry_wait(rs.backoff(duration)).await,
+                }
+                continue;
             }
-            Err(e) => e,
-        };
 
-        if let Some(duration) = retry_after_error(&rs, &strategy, &mut retry_info, &mut err).await {
-            sleep(duration).await;
-            continue;
+            return Err(err);
         }
-
-        return Err(err);
+    };
+    if http {
+        request_scope::http_scope(&stats, request).await
+    } else {
+        request_scope::scope(&stats, request).await
     }
 }
 
@@ -523,7 +593,10 @@ mod tests {
     use http::StatusCode;
 
     fn make_retry_manager() -> Arc<RetryManager> {
-        Arc::new(RetryManager::new(Arc::new(ErrMapComponent::default())))
+        Arc::new(RetryManager::new(
+            Arc::new(ErrMapComponent::default()),
+            Default::default(),
+        ))
     }
 
     fn make_query_server_error(kind: queryx::error::ServerErrorKind, retry: bool) -> Error {
@@ -604,5 +677,268 @@ mod tests {
     #[test]
     fn test_http_connect_failed_allows_non_idempotent_retry() {
         assert!(RetryReason::HttpConnectFailed.allows_non_idempotent_retry());
+    }
+
+    mod stats {
+        use super::*;
+        use crate::retrybesteffort::BestEffortRetryStrategy;
+
+        fn manager(stats: &Arc<StatsCollector>) -> RetryManager {
+            RetryManager::new(Arc::new(ErrMapComponent::default()), stats.clone())
+        }
+
+        #[tokio::test]
+        async fn retries_are_counted_by_reason() {
+            let stats = Arc::new(StatsCollector::new(true));
+            let rm = manager(&stats);
+            let best_effort: Arc<dyn RetryStrategy> = Arc::new(BestEffortRetryStrategy::default());
+            let fail_fast: Arc<dyn RetryStrategy> = Arc::new(FailFastRetryStrategy::default());
+            let mut request = RetryRequest::new("get", true);
+
+            // Always retried, whatever the strategy.
+            for _ in 0..2 {
+                assert!(rm
+                    .maybe_retry(fail_fast.clone(), &mut request, RetryReason::KvNotMyVbucket)
+                    .await
+                    .is_some());
+            }
+            // Retried because the strategy says so.
+            assert!(rm
+                .maybe_retry(best_effort, &mut request, RetryReason::KvLocked)
+                .await
+                .is_some());
+            // Not retried, so not counted.
+            assert!(rm
+                .maybe_retry(fail_fast, &mut request, RetryReason::KvTemporaryFailure)
+                .await
+                .is_none());
+
+            assert_eq!(request.retry_attempts, 3);
+            assert_eq!(
+                stats.rotate().net.retries,
+                vec![(RetryReason::KvNotMyVbucket, 2), (RetryReason::KvLocked, 1)]
+            );
+        }
+
+        #[tokio::test]
+        async fn the_backoff_is_counted_as_waiting_on_retry_and_returns_to_zero() {
+            let stats = Arc::new(StatsCollector::new(true));
+            let rm = manager(&stats);
+            stats.rotate();
+
+            let mut backoff = Box::pin(rm.backoff(Duration::from_secs(1)));
+            assert!(futures::poll!(backoff.as_mut()).is_pending());
+            assert_eq!(stats.rotate().net.retry_wait_peak, 1);
+            drop(backoff);
+            assert_eq!(stats.rotate().net.retry_wait_peak, 1);
+            assert_eq!(stats.rotate().net.retry_wait_peak, 0);
+
+            // A backoff that runs to its end releases the gauge too.
+            rm.backoff(Duration::from_millis(1)).await;
+            assert_eq!(stats.rotate().net.retry_wait_peak, 1);
+            assert_eq!(stats.rotate().net.retry_wait_peak, 0);
+        }
+
+        #[tokio::test]
+        async fn orchestrated_retries_are_counted_and_wait_on_retry() {
+            let stats = Arc::new(StatsCollector::new(true));
+            let rm = Arc::new(manager(&stats));
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let result = orchestrate_retries(
+                rm,
+                Arc::new(BestEffortRetryStrategy::default()),
+                RetryRequest::new("query", true),
+                async || {
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        Err(make_query_server_error(
+                            queryx::error::ServerErrorKind::IndexNotFound,
+                            false,
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            assert!(result.is_ok());
+
+            let net = stats.rotate().net;
+            assert_eq!(net.retries, vec![(RetryReason::QueryIndexNotFound, 1)]);
+            assert_eq!(net.retry_wait_peak, 1);
+        }
+
+        /// A request that never sent still records its phases, backoffs from before its
+        /// service was named included.
+        #[tokio::test]
+        async fn an_http_requests_backoffs_are_its_retry_phase() {
+            use crate::stats::{request_scope, Phase, StatsService};
+
+            let stats = Arc::new(StatsCollector::new(true));
+            let rm = Arc::new(manager(&stats));
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let result: error::Result<()> = orchestrate_retries(
+                rm,
+                Arc::new(BestEffortRetryStrategy::default()),
+                RetryRequest::new("query", true),
+                async || {
+                    // The first pass fails before its component names the service.
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                        request_scope::http_service(StatsService::Query);
+                    }
+                    // No query node twice (retried), then a failure that isn't retried.
+                    if calls.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                        Err(ErrorKind::ServiceNotAvailable {
+                            service: crate::service_type::ServiceType::QUERY,
+                        }
+                        .into())
+                    } else {
+                        Err(make_query_server_error(
+                            queryx::error::ServerErrorKind::ParsingFailure,
+                            false,
+                        ))
+                    }
+                },
+            )
+            .await;
+            assert!(result.is_err());
+
+            let snap = stats.rotate();
+            let p = snap.service(StatsService::Query).phases;
+            assert_eq!(snap.service(StatsService::Query).attempts, 0);
+            let retry = p.get(Phase::Retry).unwrap();
+            assert!(retry > Duration::ZERO, "{p:?}");
+            // Nothing was sent, so all but the backoffs is SDK time.
+            assert_eq!(p.get(Phase::Net), Some(Duration::ZERO));
+            assert!(p.get(Phase::Sdk).is_some());
+        }
+
+        #[tokio::test]
+        async fn a_kv_retry_loop_records_no_http_phases() {
+            use crate::stats::{request_scope, StatsService};
+
+            let stats = Arc::new(StatsCollector::new(true));
+            let rm = Arc::new(manager(&stats));
+            orchestrate_retries_timed(
+                rm,
+                Arc::new(BestEffortRetryStrategy::default()),
+                RetryRequest::new("get", true),
+                None,
+                async || {
+                    request_scope::http_service(StatsService::Query);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            let snap = stats.rotate();
+            assert!(StatsService::ALL
+                .iter()
+                .all(|s| snap.service(*s).phases.is_empty()));
+        }
+
+        #[tokio::test]
+        async fn a_request_is_in_flight_and_sampled_once_across_its_attempts() {
+            use crate::stats::{request_scope, StatsService};
+
+            let stats = Arc::new(StatsCollector::new(true));
+            stats.set_sample_every(2);
+            let rm = Arc::new(manager(&stats));
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let calls = std::sync::atomic::AtomicUsize::new(0);
+                let decisions = std::sync::Mutex::new(Vec::new());
+                orchestrate_retries(
+                    rm.clone(),
+                    Arc::new(BestEffortRetryStrategy::default()),
+                    RetryRequest::new("query", true),
+                    async || {
+                        assert!(request_scope::in_request());
+                        decisions
+                            .lock()
+                            .unwrap()
+                            .push(request_scope::sample(&stats, StatsService::Query));
+                        // A retry loop inside the request is part of it.
+                        orchestrate_retries(
+                            rm.clone(),
+                            Arc::new(BestEffortRetryStrategy::default()),
+                            RetryRequest::new("inner", true),
+                            async || Ok(()),
+                        )
+                        .await?;
+                        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                            Err(make_query_server_error(
+                                queryx::error::ServerErrorKind::IndexNotFound,
+                                false,
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .await
+                .unwrap();
+                requests.push(decisions.into_inner().unwrap());
+            }
+            assert!(!request_scope::in_request());
+
+            // Every attempt follows its request's decision, and the requests alternate.
+            assert_eq!(requests, [vec![false; 3], vec![true; 3]]);
+            let net = stats.rotate().net;
+            assert_eq!(net.in_flight_peak, 1);
+            assert_eq!(net.retry_wait_peak, 1);
+            assert_eq!(stats.rotate().net.in_flight_peak, 0);
+        }
+
+        #[tokio::test]
+        async fn backoffs_are_the_retry_phase() {
+            use crate::stats::{Phase, RequestTimings};
+
+            let stats = Arc::new(StatsCollector::new(true));
+            let rm = Arc::new(manager(&stats));
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let timings = RequestTimings::new();
+            let started = std::time::Instant::now();
+            orchestrate_retries_timed(
+                rm,
+                Arc::new(BestEffortRetryStrategy::default()),
+                RetryRequest::new("query", true),
+                Some(&timings),
+                async || {
+                    if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+                        Err(make_query_server_error(
+                            queryx::error::ServerErrorKind::IndexNotFound,
+                            false,
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .unwrap();
+
+            let retry = timings.get(Phase::Retry);
+            assert!(retry > Duration::ZERO, "{timings:?}");
+            assert!(retry <= started.elapsed(), "{timings:?}");
+        }
+
+        #[tokio::test]
+        async fn disabled_records_nothing() {
+            let stats = Arc::new(StatsCollector::new(false));
+            let rm = manager(&stats);
+            let mut request = RetryRequest::new("get", true);
+            rm.maybe_retry(
+                Arc::new(FailFastRetryStrategy::default()),
+                &mut request,
+                RetryReason::KvNotMyVbucket,
+            )
+            .await;
+            rm.backoff(Duration::from_millis(1)).await;
+
+            stats.set_enabled(true);
+            let net = stats.rotate().net;
+            assert!(net.retries.is_empty());
+            assert_eq!(net.retry_wait_peak, 0);
+        }
     }
 }

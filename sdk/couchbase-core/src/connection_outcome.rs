@@ -78,7 +78,7 @@ impl Display for ConnectStage {
     }
 }
 
-/// The SDK-RFC 87 connection failure categories, for the connect failed line.
+/// The SDK-RFC 87 connection failure categories, for the connect failed line and the stats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConnectFailureCategory {
     ConnectTimeout,

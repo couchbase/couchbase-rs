@@ -222,8 +222,9 @@ impl ConversationalQuery {
         }
         .instrument(ctx.span().clone())
         .await;
+        let stream_errors = ctx.stream_errors();
         ctx.end_operation(result.as_ref().err());
-        result
+        result.map(|r| r.count_stream_errors(stream_errors))
     }
 
     /// Begins a new chat about the given keyspaces.
@@ -337,8 +338,9 @@ impl ConversationalQueryChat {
             )
             .instrument(ctx.span().clone())
             .await;
+        let stream_errors = ctx.stream_errors();
         ctx.end_operation(result.as_ref().err());
-        result
+        result.map(|r| r.count_stream_errors(stream_errors))
     }
 
     /// Pauses the chat, so that Query persists it.

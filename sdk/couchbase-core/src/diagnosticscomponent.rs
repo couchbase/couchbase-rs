@@ -36,6 +36,8 @@ use crate::retry::{RetryManager, RetryReason, RetryRequest};
 use crate::retrybesteffort::{BestEffortRetryStrategy, ExponentialBackoffCalculator};
 use crate::searchcomponent::SearchComponent;
 use crate::service_type::ServiceType;
+use crate::stats::{StatsCollector, StatsService};
+use crate::tracingcomponent::MetricsName;
 use chrono::Utc;
 use futures::future::join_all;
 use futures::stream::FuturesUnordered;
@@ -212,6 +214,20 @@ impl<C: Client + 'static, M: KvEndpointClientManager> DiagnosticsComponent<C, M>
             services.insert(ServiceType::MEMD, kv_report);
         }
 
+        for (service, reports) in &services {
+            for report in reports {
+                match report.state {
+                    PingState::Ok => {}
+                    PingState::Error => count_failed_ping(
+                        self.retry_manager.stats(),
+                        service,
+                        report.error.as_ref(),
+                    ),
+                    PingState::Timeout => count_timed_out_ping(self.retry_manager.stats(), service),
+                }
+            }
+        }
+
         Ok(PingReport {
             version: 2,
             id: Uuid::new_v4().to_string(),
@@ -297,7 +313,7 @@ impl<C: Client + 'static, M: KvEndpointClientManager> DiagnosticsComponent<C, M>
                     RetryReason::NotReady
                 );
 
-                sleep(duration).await;
+                self.retry_manager.backoff(duration).await;
             } else {
                 return Err(Error::new_message_error(
                     "retry manager indicated no retry, this is a bug",
@@ -318,6 +334,11 @@ impl<C: Client + 'static, M: KvEndpointClientManager> DiagnosticsComponent<C, M>
             }
         };
 
+        for res in &query_result {
+            if let Err(e) = res {
+                count_failed_ping(self.retry_manager.stats(), &ServiceType::QUERY, Some(e));
+            }
+        }
         if desired_state == ClusterState::Online {
             query_result.into_iter().all(|res| res.is_ok())
         } else {
@@ -337,6 +358,11 @@ impl<C: Client + 'static, M: KvEndpointClientManager> DiagnosticsComponent<C, M>
             }
         };
 
+        for res in &search_result {
+            if let Err(e) = res {
+                count_failed_ping(self.retry_manager.stats(), &ServiceType::SEARCH, Some(e));
+            }
+        }
         if desired_state == ClusterState::Online {
             search_result.into_iter().all(|res| res.is_ok())
         } else {
@@ -351,6 +377,11 @@ impl<C: Client + 'static, M: KvEndpointClientManager> DiagnosticsComponent<C, M>
 
         let mut pools_ok = Vec::with_capacity(responses.len());
         for response in responses.values() {
+            for res in response {
+                if let Err(e) = res {
+                    count_failed_ping(self.retry_manager.stats(), &ServiceType::MEMD, Some(e));
+                }
+            }
             let is_pool_ok = if desired_state == ClusterState::Online {
                 response.iter().all(|res| res.is_ok())
             } else {
@@ -451,5 +482,56 @@ impl<C: Client + 'static, M: KvEndpointClientManager> DiagnosticsComponent<C, M>
             namespace: client.bucket_name(),
             state,
         }
+    }
+}
+
+/// Pings (explicit or from wait_until_ready) count as requests, so a failed one is an error.
+fn count_failed_ping(stats: &StatsCollector, service: &ServiceType, error: Option<&Error>) {
+    if let Some(service) = StatsService::from_service_type(service.clone()) {
+        let name = match error.map(|e| e.metrics_name()) {
+            Some("_OTHER") | None => "OtherFailure",
+            Some(name) => name,
+        };
+        stats.record_error(service, name);
+    }
+}
+
+/// A timeout, so not towards the errors trigger.
+fn count_timed_out_ping(stats: &StatsCollector, service: &ServiceType) {
+    if let Some(service) = StatsService::from_service_type(service.clone()) {
+        stats.record_error(service, "UnambiguousTimeout");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::MemdxError;
+
+    #[test]
+    fn failed_and_timed_out_pings_count_as_errors() {
+        let stats = StatsCollector::new(true);
+        let closed = Error::new_contextual_memdx_error(MemdxError::new(
+            crate::memdx::error::Error::new_cancelled_error(
+                crate::memdx::error::CancellationErrorKind::ClosedInFlight,
+            ),
+        ));
+        count_failed_ping(&stats, &ServiceType::MEMD, Some(&closed));
+        count_failed_ping(&stats, &ServiceType::QUERY, None);
+        count_timed_out_ping(&stats, &ServiceType::SEARCH);
+
+        let snap = stats.rotate();
+        let kv = &snap.service(StatsService::Kv).errors;
+        assert_eq!(kv.len(), 1, "{kv:?}");
+        assert_eq!(kv[0].1, 1);
+        assert_ne!(kv[0].0, "_OTHER");
+        assert_eq!(
+            snap.service(StatsService::Query).errors,
+            vec![("OtherFailure", 1)]
+        );
+        assert_eq!(
+            snap.service(StatsService::Search).errors,
+            vec![("UnambiguousTimeout", 1)]
+        );
     }
 }

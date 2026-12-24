@@ -133,7 +133,8 @@ impl CouchbaseList<'_> {
                 self.collection.keyspace(),
                 create_span!("list_iter"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .get(&self.id, None)
@@ -160,7 +161,8 @@ impl CouchbaseList<'_> {
                 self.collection.keyspace(),
                 create_span!("list_get"),
             )
-            .await;
+            .await
+            .without_stats();
 
         let result = collection
             .lookup_in(id, &[LookupInSpec::get(format!("[{index}]"), None)], None)
@@ -182,7 +184,8 @@ impl CouchbaseList<'_> {
                 self.collection.keyspace(),
                 create_span!("list_remove"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .mutate_in(
@@ -207,7 +210,8 @@ impl CouchbaseList<'_> {
                 self.collection.keyspace(),
                 create_span!("list_append"),
             )
-            .await;
+            .await
+            .without_stats();
         let spec = match MutateInSpec::array_append("", &[value], None) {
             Ok(spec) => spec,
             Err(e) => {
@@ -239,7 +243,8 @@ impl CouchbaseList<'_> {
                 self.collection.keyspace(),
                 create_span!("list_prepend"),
             )
-            .await;
+            .await
+            .without_stats();
         let spec = match MutateInSpec::array_prepend("", &[value], None) {
             Ok(spec) => spec,
             Err(e) => {
@@ -274,7 +279,8 @@ impl CouchbaseList<'_> {
                 self.collection.keyspace(),
                 create_span!("list_position"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .get(&self.id, None)
@@ -298,7 +304,8 @@ impl CouchbaseList<'_> {
                 self.collection.keyspace(),
                 create_span!("list_len"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .lookup_in(&self.id, &[LookupInSpec::count("", None)], None)
@@ -324,7 +331,8 @@ impl CouchbaseList<'_> {
                 self.collection.keyspace(),
                 create_span!("list_clear"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .remove(&self.id, None)
@@ -359,7 +367,8 @@ impl CouchbaseMap<'_> {
                 self.collection.keyspace(),
                 create_span!("map_iter"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .get(&self.id, None)
@@ -383,7 +392,8 @@ impl CouchbaseMap<'_> {
                 self.collection.keyspace(),
                 create_span!("map_get"),
             )
-            .await;
+            .await
+            .without_stats();
         let id = id.into();
         let result = self
             .collection
@@ -409,7 +419,8 @@ impl CouchbaseMap<'_> {
                 self.collection.keyspace(),
                 create_span!("map_insert"),
             )
-            .await;
+            .await
+            .without_stats();
         let id = id.into();
         let spec = match MutateInSpec::upsert(&id, value, None) {
             Ok(spec) => spec,
@@ -442,7 +453,8 @@ impl CouchbaseMap<'_> {
                 self.collection.keyspace(),
                 create_span!("map_remove"),
             )
-            .await;
+            .await
+            .without_stats();
         let id = id.into();
         let result = self
             .collection
@@ -464,7 +476,8 @@ impl CouchbaseMap<'_> {
                 self.collection.keyspace(),
                 create_span!("map_contains_key"),
             )
-            .await;
+            .await
+            .without_stats();
         let id = id.into();
         let result = self
             .collection
@@ -486,7 +499,8 @@ impl CouchbaseMap<'_> {
                 self.collection.keyspace(),
                 create_span!("map_len"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .lookup_in(&self.id, &[LookupInSpec::count("", None)], None)
@@ -512,7 +526,8 @@ impl CouchbaseMap<'_> {
                 self.collection.keyspace(),
                 create_span!("map_keys"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .get(&self.id, None)
@@ -536,7 +551,8 @@ impl CouchbaseMap<'_> {
                 self.collection.keyspace(),
                 create_span!("map_values"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .get(&self.id, None)
@@ -560,7 +576,8 @@ impl CouchbaseMap<'_> {
                 self.collection.keyspace(),
                 create_span!("map_clear"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .remove(&self.id, None)
@@ -594,7 +611,8 @@ impl CouchbaseSet<'_> {
                 self.collection.keyspace(),
                 create_span!("set_iter"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .get(&self.id, None)
@@ -620,7 +638,8 @@ impl CouchbaseSet<'_> {
                 self.collection.keyspace(),
                 create_span!("set_insert"),
             )
-            .await;
+            .await
+            .without_stats();
         let spec = match MutateInSpec::array_add_unique("", value, None) {
             Ok(spec) => spec,
             Err(e) => {
@@ -663,7 +682,8 @@ impl CouchbaseSet<'_> {
                 self.collection.keyspace(),
                 create_span!("set_remove"),
             )
-            .await;
+            .await
+            .without_stats();
 
         let result = self.remove_loop(&ctx, value).await;
 
@@ -728,7 +748,8 @@ impl CouchbaseSet<'_> {
                 self.collection.keyspace(),
                 create_span!("set_values"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .get(&self.id, None)
@@ -755,7 +776,8 @@ impl CouchbaseSet<'_> {
                 self.collection.keyspace(),
                 create_span!("set_contains"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .get(&self.id, None)
@@ -779,7 +801,8 @@ impl CouchbaseSet<'_> {
                 self.collection.keyspace(),
                 create_span!("set_len"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .lookup_in(&self.id, &[LookupInSpec::count("", None)], None)
@@ -805,7 +828,8 @@ impl CouchbaseSet<'_> {
                 self.collection.keyspace(),
                 create_span!("set_clear"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .remove(&self.id, None)
@@ -838,7 +862,8 @@ impl CouchbaseQueue<'_> {
                 self.collection.keyspace(),
                 create_span!("queue_iter"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .get(&self.id, None)
@@ -863,7 +888,8 @@ impl CouchbaseQueue<'_> {
                 self.collection.keyspace(),
                 create_span!("queue_push"),
             )
-            .await;
+            .await
+            .without_stats();
         let spec = match MutateInSpec::array_prepend("", &[value], None) {
             Ok(spec) => spec,
             Err(e) => {
@@ -897,7 +923,8 @@ impl CouchbaseQueue<'_> {
                 self.collection.keyspace(),
                 create_span!("queue_pop"),
             )
-            .await;
+            .await
+            .without_stats();
 
         let result = self.pop_loop(&ctx).await;
 
@@ -952,7 +979,8 @@ impl CouchbaseQueue<'_> {
                 self.collection.keyspace(),
                 create_span!("queue_len"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .lookup_in(&self.id, &[LookupInSpec::count("", None)], None)
@@ -978,7 +1006,8 @@ impl CouchbaseQueue<'_> {
                 self.collection.keyspace(),
                 create_span!("queue_clear"),
             )
-            .await;
+            .await
+            .without_stats();
         let result = self
             .collection
             .remove(&self.id, None)

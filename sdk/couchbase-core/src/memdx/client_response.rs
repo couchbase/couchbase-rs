@@ -18,11 +18,20 @@
 
 use crate::memdx::client::ResponseContext;
 use crate::memdx::packet::ResponsePacket;
+use std::time::Instant;
 
 #[derive(Debug)]
 pub struct ClientResponse {
     packet: ResponsePacket,
     response_context: Option<ResponseContext>,
+    received: Option<ReceivedAt>,
+}
+
+/// When the read loop read a response, and handed it over after any decompression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReceivedAt {
+    pub(crate) read: Instant,
+    pub(crate) handed_over: Instant,
 }
 
 impl ClientResponse {
@@ -30,11 +39,25 @@ impl ClientResponse {
         Self {
             packet,
             response_context,
+            received: None,
         }
+    }
+
+    pub(crate) fn with_received(mut self, received: Option<ReceivedAt>) -> Self {
+        self.received = received;
+        self
+    }
+
+    pub(crate) fn received(&self) -> Option<ReceivedAt> {
+        self.received
     }
 
     pub fn packet(self) -> ResponsePacket {
         self.packet
+    }
+
+    pub(crate) fn packet_ref(&self) -> &ResponsePacket {
+        &self.packet
     }
 
     pub fn response_context(&self) -> Option<&ResponseContext> {

@@ -23,7 +23,9 @@ use crate::memdx::dispatcher::OrphanResponseHandler;
 use crate::options::agent::{
     AgentOptions, CompressionConfig, ConfigPollerConfig, HttpConfig, KvConfig, SeedConfig,
 };
+use crate::stats::StatsCollector;
 use crate::tls_config::TlsConfig;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -49,6 +51,8 @@ pub struct OnDemandAgentManagerOptions {
     /// Identifies the SDK instance in the KV HELLO connection ID (see
     /// [`client_ids`](crate::client_ids)). Every agent of one instance shares it.
     pub instance_id: InstanceId,
+    /// The periodic stats collector, one per SDK instance. Defaults to a disabled collector.
+    pub stats: Arc<StatsCollector>,
 }
 
 impl OnDemandAgentManagerOptions {
@@ -67,6 +71,7 @@ impl OnDemandAgentManagerOptions {
             orphan_response_handler: None,
             log_redaction: false,
             instance_id: InstanceId::new_random(),
+            stats: Arc::new(StatsCollector::new(false)),
         }
     }
 
@@ -137,6 +142,11 @@ impl OnDemandAgentManagerOptions {
         self.instance_id = instance_id;
         self
     }
+
+    pub fn stats(mut self, stats: Arc<StatsCollector>) -> Self {
+        self.stats = stats;
+        self
+    }
 }
 
 impl From<OnDemandAgentManagerOptions> for AgentOptions {
@@ -156,6 +166,7 @@ impl From<OnDemandAgentManagerOptions> for AgentOptions {
             orphan_response_handler: opts.orphan_response_handler,
             log_redaction: opts.log_redaction,
             instance_id: opts.instance_id,
+            stats: opts.stats,
             sdk_shutdown: None,
         }
     }
@@ -177,6 +188,43 @@ impl From<AgentOptions> for OnDemandAgentManagerOptions {
             orphan_response_handler: opts.orphan_response_handler,
             log_redaction: opts.log_redaction,
             instance_id: opts.instance_id,
+            stats: opts.stats,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authenticator::PasswordAuthenticator;
+
+    fn options() -> OnDemandAgentManagerOptions {
+        OnDemandAgentManagerOptions::new(
+            SeedConfig::new(),
+            Authenticator::PasswordAuthenticator(PasswordAuthenticator {
+                username: "user".to_string(),
+                password: "pass".to_string(),
+            }),
+        )
+    }
+
+    #[test]
+    fn conversions_keep_the_stats_collector() {
+        let stats = Arc::new(StatsCollector::new(true));
+        let opts = options().stats(stats.clone());
+        let agent: AgentOptions = opts.into();
+        assert!(Arc::ptr_eq(&agent.stats, &stats));
+        let back: OnDemandAgentManagerOptions = agent.into();
+        assert!(Arc::ptr_eq(&back.stats, &stats));
+    }
+
+    #[test]
+    fn the_default_stats_collector_is_disabled() {
+        assert!(!options().stats.is_enabled());
+        assert!(
+            !AgentOptions::new(SeedConfig::new(), options().authenticator)
+                .stats
+                .is_enabled()
+        );
     }
 }

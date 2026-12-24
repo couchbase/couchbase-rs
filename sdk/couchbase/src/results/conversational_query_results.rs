@@ -19,6 +19,7 @@
 //! Result types for Conversational Query operations.
 
 use crate::clients::conversational_query_client::map_error;
+use crate::clients::tracing_client::StreamErrorCounter;
 use crate::error;
 use crate::results::query_results::{QueryMetrics, QueryStatus, QueryWarning};
 use couchbase_core::queryx;
@@ -115,6 +116,7 @@ impl From<&queryx::query_result::MetaData> for ConversationalMetaData {
 /// reading any rows.
 pub struct ConversationalResult {
     wrapped: QueryResultStream,
+    stream_errors: Option<StreamErrorCounter>,
 }
 
 impl std::fmt::Debug for ConversationalResult {
@@ -127,11 +129,20 @@ impl std::fmt::Debug for ConversationalResult {
 
 impl From<QueryResultStream> for ConversationalResult {
     fn from(wrapped: QueryResultStream) -> Self {
-        Self { wrapped }
+        Self {
+            wrapped,
+            stream_errors: None,
+        }
     }
 }
 
 impl ConversationalResult {
+    /// Counts an error read from the rows in the periodic stats.
+    pub(crate) fn count_stream_errors(mut self, counter: Option<StreamErrorCounter>) -> Self {
+        self.stream_errors = counter;
+        self
+    }
+
     /// Returns the generated statement, when Query returned one.
     pub fn generated_statement(&self) -> Option<&str> {
         // Query sends the statement before any results, so it is in the early metadata.
@@ -149,6 +160,7 @@ impl ConversationalResult {
     ) -> impl Stream<Item = error::Result<V>> + 'a {
         ConversationalQueryRows {
             wrapped: &mut self.wrapped,
+            stream_errors: &mut self.stream_errors,
             phantom_data: PhantomData,
         }
     }
@@ -156,6 +168,7 @@ impl ConversationalResult {
 
 struct ConversationalQueryRows<'a, V: DeserializeOwned> {
     wrapped: &'a mut QueryResultStream,
+    stream_errors: &'a mut Option<StreamErrorCounter>,
     phantom_data: PhantomData<&'a V>,
 }
 
@@ -167,7 +180,11 @@ impl<V: DeserializeOwned> Stream for ConversationalQueryRows<'_, V> {
             Poll::Ready(Some(Ok(row))) => Poll::Ready(Some(
                 serde_json::from_slice(&row).map_err(error::Error::decoding_failure_from_serde),
             )),
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(map_error(e)))),
+            Poll::Ready(Some(Err(e))) => {
+                let e = map_error(e);
+                StreamErrorCounter::record(self.stream_errors, &e);
+                Poll::Ready(Some(Err(e)))
+            }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
