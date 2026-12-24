@@ -21,12 +21,13 @@
 //! the authenticator contributes only its kind.
 
 use crate::authenticator::Authenticator;
-use crate::options::cluster_options::TlsOptions;
+use crate::options::cluster_options::{periodic_stats_mode_name, TlsOptions};
 use crate::retry::RetryStrategy;
 use couchbase_core::log_redaction::system_data;
 use couchbase_core::options::agent::{CompressionMode, ConfigPollerConfig, HttpConfig, KvConfig};
 use couchbase_core::options::ondemand_agentmanager::OnDemandAgentManagerOptions;
 use couchbase_core::options::orphan_reporter::OrphanReporterConfig;
+use couchbase_core::stats::{BreakdownThresholds, PeriodicStatsConfig, PeriodicStatsMode};
 use serde_json::{json, Map, Value};
 use std::fmt::{Display, Formatter};
 use std::time::Duration;
@@ -99,6 +100,17 @@ pub(crate) struct EffectiveConfig {
     retry_strategy: String,
     log_redaction: bool,
     max_allowed_instances: usize,
+    periodic_stats: PeriodicStatsSnapshot,
+}
+
+#[derive(Clone, Debug)]
+struct PeriodicStatsSnapshot {
+    mode: PeriodicStatsMode,
+    interval: Duration,
+    sub_windows: u32,
+    sample_every: u32,
+    thresholds: BreakdownThresholds,
+    callback: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,6 +124,7 @@ pub(crate) enum DnsSnapshot {
 
 impl EffectiveConfig {
     /// `core_opts` must already have the connection-string overrides merged in.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         core_opts: &OnDemandAgentManagerOptions,
         tls: Option<TlsSnapshot>,
@@ -120,6 +133,7 @@ impl EffectiveConfig {
         dns: Option<DnsSnapshot>,
         retry_strategy: &dyn RetryStrategy,
         max_allowed_instances: usize,
+        periodic_stats: &PeriodicStatsConfig,
     ) -> Self {
         let tls_enabled = core_opts.tls_config.is_some();
         Self {
@@ -148,6 +162,14 @@ impl EffectiveConfig {
             retry_strategy: type_name_from_debug(retry_strategy),
             log_redaction: core_opts.log_redaction,
             max_allowed_instances,
+            periodic_stats: PeriodicStatsSnapshot {
+                mode: periodic_stats.mode,
+                interval: periodic_stats.interval,
+                sub_windows: periodic_stats.sub_windows,
+                sample_every: periodic_stats.sample_every,
+                thresholds: periodic_stats.thresholds.clone(),
+                callback: periodic_stats.callback.is_some(),
+            },
         }
     }
 
@@ -172,6 +194,7 @@ impl EffectiveConfig {
             None,
             &couchbase_core::retrybesteffort::BestEffortRetryStrategy::default(),
             crate::open_clusters::DEFAULT_MAX_ALLOWED_INSTANCES,
+            &PeriodicStatsConfig::new(core_opts.instance_id),
         )
     }
 
@@ -242,6 +265,21 @@ impl EffectiveConfig {
             }),
         };
 
+        let stats = &self.periodic_stats;
+        let periodic_stats = json!({
+            "mode": periodic_stats_mode_name(stats.mode),
+            "interval_ms": ms(stats.interval),
+            "sub_windows": stats.sub_windows,
+            "sample_every": stats.sample_every,
+            "breakdown_on_request_errors": stats.thresholds.request_errors,
+            "breakdown_on_request_cancellations": stats.thresholds.request_cancellations,
+            "breakdown_on_unexpected_disconnects": stats.thresholds.unexpected_disconnects,
+            "breakdown_on_avg_process_cpu_percent": stats.thresholds.avg_process_cpu_percent,
+            // Fractional, so a sub-millisecond threshold doesn't read as 0 (off).
+            "breakdown_on_sdk_delay_ms": stats.thresholds.sdk_delay.as_secs_f64() * 1000.0,
+            "callback": stats.callback,
+        });
+
         let mut root = Map::new();
         root.insert("security".into(), Value::Object(security));
         root.insert(
@@ -292,6 +330,7 @@ impl EffectiveConfig {
             "max_allowed_instances".into(),
             json!(self.max_allowed_instances),
         );
+        root.insert("periodic_stats".into(), periodic_stats);
         Value::Object(root)
     }
 }

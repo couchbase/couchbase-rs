@@ -53,6 +53,8 @@ mod helpers;
 mod httpcomponent;
 pub mod httpx;
 mod kv_connection_log;
+#[cfg(test)]
+mod kv_hot_path_bench;
 mod kv_orchestration;
 mod kvclient;
 mod kvclient_babysitter;
