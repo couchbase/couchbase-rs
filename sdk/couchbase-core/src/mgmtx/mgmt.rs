@@ -82,6 +82,7 @@ impl<C: Client> Management<C> {
 
         let mut req = Request::new(method, format!("{}/{}", self.endpoint, path.into()))
             .auth(auth)
+            .service(crate::service_type::ServiceType::MGMT)
             .user_agent(self.user_agent.clone())
             .content_type(content_type.into())
             .body(body);
@@ -232,27 +233,53 @@ impl<C: Client> Management<C> {
         &self,
         opts: &GetTerseClusterConfigOptions<'_>,
     ) -> error::Result<TerseConfig> {
-        let method = Method::GET;
-        let path = "pools/default/nodeServices".to_string();
+        parse_json_body(
+            &self
+                .terse_config_bytes(
+                    "pools/default/nodeServices".to_string(),
+                    "get_terse_cluster_config",
+                    opts.on_behalf_of_info,
+                )
+                .await?,
+        )
+    }
 
+    /// The config as received, unparsed.
+    pub async fn get_terse_cluster_config_bytes(
+        &self,
+        opts: &GetTerseClusterConfigOptions<'_>,
+    ) -> error::Result<Bytes> {
+        self.terse_config_bytes(
+            "pools/default/nodeServices".to_string(),
+            "get_terse_cluster_config",
+            opts.on_behalf_of_info,
+        )
+        .await
+    }
+
+    async fn terse_config_bytes(
+        &self,
+        path: String,
+        feature: &str,
+        on_behalf_of_info: Option<&OnBehalfOfInfo>,
+    ) -> error::Result<Bytes> {
+        let method = Method::GET;
         let resp = self
             .execute(
                 method.clone(),
                 &path,
                 "",
-                opts.on_behalf_of_info.cloned(),
+                on_behalf_of_info.cloned(),
                 None,
                 None,
             )
             .await?;
 
         if resp.status() != 200 {
-            return Err(
-                Self::decode_common_error(method, path, "get_terse_cluster_config", resp).await,
-            );
+            return Err(Self::decode_common_error(method, path, feature, resp).await);
         }
 
-        parse_response_json(resp).await
+        read_response_body(resp).await
     }
 
     pub async fn get_full_cluster_config(
@@ -286,27 +313,28 @@ impl<C: Client> Management<C> {
         &self,
         opts: &GetTerseBucketConfigOptions<'_>,
     ) -> error::Result<TerseConfig> {
-        let method = Method::GET;
-        let path = format!("pools/default/b/{}", opts.bucket_name);
+        parse_json_body(
+            &self
+                .terse_config_bytes(
+                    format!("pools/default/b/{}", opts.bucket_name),
+                    "get_terse_bucket_config",
+                    opts.on_behalf_of_info,
+                )
+                .await?,
+        )
+    }
 
-        let resp = self
-            .execute(
-                method.clone(),
-                &path,
-                "",
-                opts.on_behalf_of_info.cloned(),
-                None,
-                None,
-            )
-            .await?;
-
-        if resp.status() != 200 {
-            return Err(
-                Self::decode_common_error(method, path, "get_terse_bucket_config", resp).await,
-            );
-        }
-
-        parse_response_json(resp).await
+    /// The config as received, unparsed.
+    pub async fn get_terse_bucket_config_bytes(
+        &self,
+        opts: &GetTerseBucketConfigOptions<'_>,
+    ) -> error::Result<Bytes> {
+        self.terse_config_bytes(
+            format!("pools/default/b/{}", opts.bucket_name),
+            "get_terse_bucket_config",
+            opts.on_behalf_of_info,
+        )
+        .await
     }
 
     pub async fn get_full_bucket_config(
@@ -450,12 +478,17 @@ impl<C: Client> Management<C> {
 }
 
 pub(crate) async fn parse_response_json<T: DeserializeOwned>(resp: Response) -> error::Result<T> {
-    let body = resp
-        .bytes()
-        .await
-        .map_err(|e| error::Error::new_message_error(format!("could not read response: {e}")))?;
+    parse_json_body(&read_response_body(resp).await?)
+}
 
-    serde_json::from_slice(&body)
+async fn read_response_body(resp: Response) -> error::Result<Bytes> {
+    resp.bytes()
+        .await
+        .map_err(|e| error::Error::new_message_error(format!("could not read response: {e}")))
+}
+
+fn parse_json_body<T: DeserializeOwned>(body: &[u8]) -> error::Result<T> {
+    serde_json::from_slice(body)
         .map_err(|e| error::Error::new_message_error(format!("could not parse response: {e}")))
 }
 

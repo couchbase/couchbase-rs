@@ -132,10 +132,14 @@ where
         Err(e) => e,
     };
 
-    let (config, source_hostname) = if let ErrorKind::Memdx(memdx_err) = err.kind() {
+    let (config, source_hostname, source_node) = if let ErrorKind::Memdx(memdx_err) = err.kind() {
         if memdx_err.is_server_error_kind(ServerErrorKind::NotMyVbucket) {
             if let Some(config) = memdx_err.has_server_config() {
-                (config, memdx_err.dispatched_to_hostname())
+                (
+                    config,
+                    memdx_err.dispatched_to_hostname(),
+                    memdx_err.dispatched_to(),
+                )
             } else {
                 // This will automatically get retried by the retry manager.
                 debug!("Received empty NMVB response");
@@ -162,7 +166,7 @@ where
 
     nmvb_handler
         .clone()
-        .not_my_vbucket_config(config, source_hostname)
+        .not_my_vbucket_config(config, source_hostname, source_node.map(|n| n.as_str()))
         .await;
 
     Err(err)
@@ -189,20 +193,35 @@ mod tests {
     struct NVMBHandler {}
 
     impl NotMyVbucketConfigHandler for NVMBHandler {
-        async fn not_my_vbucket_config(&self, config: &[u8], source_hostname: &str) {}
+        async fn not_my_vbucket_config(
+            &self,
+            config: &[u8],
+            source_hostname: &str,
+            source_node: Option<&str>,
+        ) {
+        }
     }
+
+    /// The config, source hostname and source node of each call.
+    type Received = (Vec<u8>, String, Option<String>);
 
     #[derive(Default)]
     struct RecordingNVMBHandler {
-        received: Mutex<Vec<(Vec<u8>, String)>>,
+        received: Mutex<Vec<Received>>,
     }
 
     impl NotMyVbucketConfigHandler for RecordingNVMBHandler {
-        async fn not_my_vbucket_config(&self, config: &[u8], source_hostname: &str) {
-            self.received
-                .lock()
-                .unwrap()
-                .push((config.to_vec(), source_hostname.to_string()));
+        async fn not_my_vbucket_config(
+            &self,
+            config: &[u8],
+            source_hostname: &str,
+            source_node: Option<&str>,
+        ) {
+            self.received.lock().unwrap().push((
+                config.to_vec(),
+                source_hostname.to_string(),
+                source_node.map(str::to_string),
+            ));
         }
     }
 
@@ -217,7 +236,9 @@ mod tests {
 
         let mut err = MemdxError::new(memdx::error::Error::from(server_err));
         if let Some(hostname) = dispatched_to_hostname {
-            err = err.with_dispatched_to_hostname(hostname);
+            err = err
+                .with_dispatched_to_hostname(hostname)
+                .with_dispatched_to(format!("{hostname}:11210"));
         }
 
         Error::new_contextual_memdx_error(err)
@@ -249,7 +270,11 @@ mod tests {
 
         assert!(res.is_err());
         assert_eq!(
-            vec![(b"{}".to_vec(), "10.0.0.1".to_string())],
+            vec![(
+                b"{}".to_vec(),
+                "10.0.0.1".to_string(),
+                Some("10.0.0.1:11210".to_string())
+            )],
             *handler.received.lock().unwrap()
         );
     }

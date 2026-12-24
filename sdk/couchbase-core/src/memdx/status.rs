@@ -347,6 +347,58 @@ impl From<u16> for Status {
     }
 }
 
+impl Status {
+    /// The status's name in the memcached binary protocol, as the RFCs and server logs write it,
+    /// e.g. `AUTH_ERROR`. `None` for sub-document statuses and unknown values.
+    pub fn protocol_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Status::Success => "SUCCESS",
+            Status::KeyNotFound => "NOT_FOUND",
+            Status::KeyExists => "EXISTS",
+            Status::TooBig => "TOO_BIG",
+            Status::InvalidArgs => "INVALID_ARGUMENTS",
+            Status::NotStored => "NOT_STORED",
+            Status::BadDelta => "DELTA_BADVAL",
+            Status::NotMyVbucket => "NOT_MY_VBUCKET",
+            Status::NoBucket => "NO_BUCKET",
+            Status::Locked => "LOCKED",
+            Status::OpaqueNoMatch => "OPAQUE_NO_MATCH",
+            Status::WouldThrottle => "WOULD_THROTTLE",
+            Status::ConfigOnly => "CONFIG_ONLY",
+            Status::NotLocked => "NOT_LOCKED",
+            Status::AuthStale => "AUTH_STALE",
+            Status::AuthError => "AUTH_ERROR",
+            Status::AuthContinue => "AUTH_CONTINUE",
+            Status::RangeError => "ERANGE",
+            Status::AccessError => "NO_ACCESS",
+            Status::NotInitialized => "NOT_INITIALIZED",
+            Status::RateLimitedNetworkIngress => "RATE_LIMITED_NETWORK_INGRESS",
+            Status::RateLimitedNetworkEgress => "RATE_LIMITED_NETWORK_EGRESS",
+            Status::RateLimitedMaxConnections => "RATE_LIMITED_MAX_CONNECTIONS",
+            Status::RateLimitedMaxCommands => "RATE_LIMITED_MAX_COMMANDS",
+            Status::RateLimitedScopeSizeLimitExceeded => "SCOPE_SIZE_LIMIT_EXCEEDED",
+            Status::CommandUnknown => "UNKNOWN_COMMAND",
+            Status::OutOfMemory => "NO_MEMORY",
+            Status::NotSupported => "NOT_SUPPORTED",
+            Status::InternalError => "INTERNAL_ERROR",
+            Status::Busy => "BUSY",
+            Status::TmpFail => "TEMPORARY_FAILURE",
+            Status::CollectionUnknown => "UNKNOWN_COLLECTION",
+            Status::ScopeUnknown => "UNKNOWN_SCOPE",
+            Status::DurabilityInvalidLevel => "DURABILITY_INVALID_LEVEL",
+            Status::DurabilityImpossible => "DURABILITY_IMPOSSIBLE",
+            Status::SyncWriteInProgress => "SYNC_WRITE_IN_PROGRESS",
+            Status::SyncWriteAmbiguous => "SYNC_WRITE_AMBIGUOUS",
+            Status::SyncWriteRecommitInProgress => "SYNC_WRITE_RECOMMIT_IN_PROGRESS",
+            Status::RangeScanCancelled => "RANGE_SCAN_CANCELLED",
+            Status::RangeScanMore => "RANGE_SCAN_MORE",
+            Status::RangeScanComplete => "RANGE_SCAN_COMPLETE",
+            Status::RangeScanVBUUIDNotEqual => "RANGE_SCAN_VB_UUID_NOT_EQUAL",
+            _ => return None,
+        })
+    }
+}
+
 impl Display for Status {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let txt = match self {

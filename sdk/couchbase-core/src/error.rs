@@ -17,6 +17,7 @@
  */
 
 use crate::analyticsx::error::Error as AnalyticsError;
+use crate::connection_outcome::KvConnectFailure;
 use crate::httpx::error::Error as HttpError;
 use crate::memdx;
 use crate::mgmtx::error::Error as MgmtError;
@@ -101,6 +102,14 @@ impl Error {
 
     pub fn kind(&self) -> &ErrorKind {
         &self.kind
+    }
+
+    /// For a failed KV connection attempt: the stage it reached, its category and timings.
+    pub fn kv_connect_failure(&self) -> Option<&KvConnectFailure> {
+        match self.kind.as_ref() {
+            ErrorKind::Memdx(err) => err.connect_failure(),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_memdx_error(&self) -> Option<&memdx::error::Error> {
@@ -410,6 +419,7 @@ pub struct InnerMemdxError {
     scope_name: Option<String>,
     collection_name: Option<String>,
     is_replica: bool,
+    connect_failure: Option<Box<KvConnectFailure>>,
 }
 
 impl Deref for MemdxError {
@@ -433,6 +443,7 @@ impl MemdxError {
                 scope_name: None,
                 collection_name: None,
                 is_replica: false,
+                connect_failure: None,
             }),
         }
     }
@@ -487,6 +498,16 @@ impl MemdxError {
 
     pub fn is_replica(&self) -> bool {
         self.inner.is_replica
+    }
+
+    /// For a failed KV connection attempt: the stage it reached, its category and timings.
+    pub fn connect_failure(&self) -> Option<&KvConnectFailure> {
+        self.inner.connect_failure.as_deref()
+    }
+
+    pub(crate) fn with_connect_failure(mut self, connect_failure: KvConnectFailure) -> Self {
+        self.inner.connect_failure = Some(Box::new(connect_failure));
+        self
     }
 
     pub(crate) fn set_is_replica(mut self, is_replica: bool) -> Self {

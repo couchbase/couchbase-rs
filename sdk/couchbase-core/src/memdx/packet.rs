@@ -23,8 +23,9 @@ use bytes::Bytes;
 use crate::memdx::magic::Magic;
 use crate::memdx::opcode::OpCode;
 use crate::memdx::status::Status;
+use crate::secret::Secret;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ResponsePacket {
     pub magic: Magic,
     pub op_code: OpCode,
@@ -37,6 +38,24 @@ pub struct ResponsePacket {
     pub key: Option<Bytes>,
     pub value: Option<Bytes>,
     pub framing_extras: Option<Bytes>,
+}
+
+impl std::fmt::Debug for ResponsePacket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResponsePacket")
+            .field("magic", &self.magic)
+            .field("op_code", &self.op_code)
+            .field("datatype", &self.datatype)
+            .field("status", &self.status)
+            .field("opaque", &self.opaque)
+            .field("vbucket_id", &self.vbucket_id)
+            .field("cas", &self.cas)
+            .field("extras", &self.extras)
+            .field("key", &self.key)
+            .field("value", &PacketValue(self.op_code, self.value.as_ref()))
+            .field("framing_extras", &self.framing_extras)
+            .finish()
+    }
 }
 
 impl ResponsePacket {
@@ -89,7 +108,7 @@ impl Debug for ResponsePacketHeader<'_> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct RequestPacket<'a> {
     pub(crate) magic: Magic,
     pub(crate) op_code: OpCode,
@@ -101,6 +120,37 @@ pub struct RequestPacket<'a> {
     pub(crate) value: Option<&'a [u8]>,
     pub(crate) framing_extras: Option<&'a [u8]>,
     pub(crate) opaque: Option<u32>,
+}
+
+impl std::fmt::Debug for RequestPacket<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestPacket")
+            .field("magic", &self.magic)
+            .field("op_code", &self.op_code)
+            .field("datatype", &self.datatype)
+            .field("vbucket_id", &self.vbucket_id)
+            .field("cas", &self.cas)
+            .field("extras", &self.extras)
+            .field("key", &self.key)
+            .field("value", &PacketValue(self.op_code, self.value))
+            .field("framing_extras", &self.framing_extras)
+            .field("opaque", &self.opaque)
+            .finish()
+    }
+}
+
+/// SASL payloads carry credentials in both directions, so `Debug` hides them.
+struct PacketValue<'a, T: ?Sized>(OpCode, Option<&'a T>);
+
+impl<T: std::fmt::Debug + AsRef<[u8]> + ?Sized> std::fmt::Debug for PacketValue<'_, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.0, self.1) {
+            (OpCode::SASLAuth | OpCode::SASLStep, Some(value)) => {
+                f.debug_tuple("Some").field(&Secret).finish()
+            }
+            (_, value) => value.fmt(f),
+        }
+    }
 }
 
 impl<'a> RequestPacket<'a> {

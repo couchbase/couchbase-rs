@@ -69,6 +69,8 @@ impl OpsCore {
             ServerErrorKind::NoBucket
         } else if status == Status::AuthStale {
             ServerErrorKind::AuthStale
+        } else if status == Status::AuthError {
+            ServerErrorKind::Auth
         } else if status == Status::InvalidArgs {
             return Error::new_invalid_argument_error(
                 "the server rejected the request because one or more arguments were invalid",
@@ -102,10 +104,10 @@ impl OpBootstrapEncoder for OpsCore {
             features.extend_from_slice(&bytes);
         }
 
-        let key = if request.client_name.is_empty() {
+        let key = if request.key.is_empty() {
             None
         } else {
-            Some(request.client_name.as_slice())
+            Some(request.key.as_slice())
         };
 
         let op = dispatcher

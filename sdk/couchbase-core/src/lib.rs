@@ -16,6 +16,8 @@
  *
  */
 
+#![forbid(unsafe_code)]
+
 extern crate core;
 
 pub mod address;
@@ -26,17 +28,21 @@ pub mod analyticsx;
 pub mod auth_mechanism;
 pub mod authenticator;
 pub mod cbconfig;
+pub mod client_ids;
 pub mod clusterlabels;
 mod collection_resolver_cached;
 mod collection_resolver_memd;
 mod collectionresolver;
 mod componentconfigs;
 mod compressionmanager;
+mod config_topology;
 mod configfetcher;
 mod configmanager;
 mod configparser;
 mod configwatcher;
+pub mod connection_outcome;
 pub mod connection_state;
+pub mod credential_identity;
 mod crudcomponent;
 mod diagnosticscomponent;
 mod errmap;
@@ -46,6 +52,7 @@ pub mod features;
 mod helpers;
 mod httpcomponent;
 pub mod httpx;
+mod kv_connection_log;
 mod kv_orchestration;
 mod kvclient;
 mod kvclient_babysitter;
@@ -73,7 +80,10 @@ pub mod retryfailfast;
 mod scram;
 pub mod searchcomponent;
 pub mod searchx;
+pub(crate) mod secret;
 pub mod service_type;
+#[cfg(test)]
+mod test_support;
 mod tls_config;
 pub mod tracingcomponent;
 mod util;

@@ -16,11 +16,12 @@
  *
  */
 
+use crate::secret::{self, Secret};
+use crate::service_type::ServiceType;
 use bytes::Bytes;
 use serde::Serialize;
 use std::collections::HashMap;
 
-#[derive(Debug)]
 #[non_exhaustive]
 pub struct Request {
     pub(crate) method: http::Method,
@@ -31,6 +32,24 @@ pub struct Request {
     pub(crate) body: Option<Bytes>,
     pub(crate) headers: HashMap<String, String>,
     pub(crate) unique_id: Option<String>,
+    pub(crate) service: Option<ServiceType>,
+}
+
+// The body and header values can hold credentials, so only the header names are shown.
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("uri", &self.uri)
+            .field("auth", &self.auth)
+            .field("user_agent", &self.user_agent)
+            .field("content_type", &self.content_type)
+            .field("body", &secret::optional(&self.body))
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("unique_id", &self.unique_id)
+            .field("service", &self.service)
+            .finish()
+    }
 }
 
 impl Request {
@@ -44,6 +63,7 @@ impl Request {
             body: None,
             headers: HashMap::new(),
             unique_id: None,
+            service: None,
         }
     }
 
@@ -72,16 +92,31 @@ impl Request {
         self
     }
 
+    /// Named in connection log lines.
+    pub fn service(mut self, service: impl Into<Option<ServiceType>>) -> Self {
+        self.service = service.into();
+        self
+    }
+
     pub fn add_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.insert(key.into(), value.into());
         self
     }
 }
 
-#[derive(PartialEq, Eq, Debug, Clone)]
+#[derive(PartialEq, Eq, Clone)]
 pub struct BasicAuth {
     pub(crate) username: String,
     pub(crate) password: String,
+}
+
+impl std::fmt::Debug for BasicAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BasicAuth")
+            .field("username", &self.username)
+            .field("password", &Secret)
+            .finish()
+    }
 }
 
 impl BasicAuth {
@@ -93,9 +128,17 @@ impl BasicAuth {
     }
 }
 
-#[derive(PartialEq, Eq, Debug, Clone)]
+#[derive(PartialEq, Eq, Clone)]
 pub struct BearerAuth {
     pub(crate) token: String,
+}
+
+impl std::fmt::Debug for BearerAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BearerAuth")
+            .field("token", &Secret)
+            .finish()
+    }
 }
 
 impl BearerAuth {
@@ -130,8 +173,32 @@ impl OnBehalfOfInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub enum OboPasswordOrDomain {
     Password(String),
     Domain(String),
+}
+
+impl std::fmt::Debug for OboPasswordOrDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OboPasswordOrDomain::Password(_) => f.debug_tuple("Password").field(&Secret).finish(),
+            OboPasswordOrDomain::Domain(domain) => f.debug_tuple("Domain").field(domain).finish(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_header_names_but_not_values() {
+        let req = Request::new(http::Method::GET, "http://localhost")
+            .add_header("x-secret-header", "hunter2");
+
+        let rendered = format!("{req:?}");
+        assert!(rendered.contains("x-secret-header"), "{rendered}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+    }
 }

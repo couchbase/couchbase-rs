@@ -28,7 +28,7 @@ use std::io::empty;
 use std::net::SocketAddr;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::spawn;
 use std::{env, mem};
 use tokio::io::{AsyncRead, AsyncWrite, Join, ReadHalf, WriteHalf};
@@ -49,7 +49,7 @@ use crate::memdx::connection::{ConnectionType, Stream};
 use crate::memdx::datatype::DataTypeFlag;
 use crate::memdx::dispatcher::{
     Dispatcher, DispatcherOptions, OnReadLoopCloseHandler, OrphanResponseHandler,
-    UnsolicitedPacketHandler,
+    ReadLoopCloseReason, ReadLoopClosed, UnsolicitedPacketHandler,
 };
 use crate::memdx::error;
 use crate::memdx::error::{CancellationErrorKind, Error};
@@ -125,6 +125,15 @@ struct ReadLoopOptions {
     pub local_addr: SocketAddr,
     pub peer_addr: SocketAddr,
     pub closed: Arc<AtomicBool>,
+    pub close_state: Arc<CloseState>,
+}
+
+/// How the connection ended. Each value is set once, by the read loop or `close`, whichever is
+/// first.
+#[derive(Debug, Default)]
+struct CloseState {
+    reason: OnceLock<ReadLoopCloseReason>,
+    in_flight: OnceLock<usize>,
 }
 
 #[derive(Debug)]
@@ -152,9 +161,25 @@ pub struct Client {
     peer_addr: SocketAddr,
 
     closed: Arc<AtomicBool>,
+    close_state: Arc<CloseState>,
 }
 
 impl Client {
+    /// As if each caller's future dropped just after the read loop took its entry. Returns the
+    /// original senders, so the callers keep waiting until they are dropped.
+    #[cfg(test)]
+    pub(crate) fn abandon_pending_responses(&self) -> Vec<ResponseSender> {
+        self.opaque_map
+            .lock()
+            .unwrap()
+            .values_mut()
+            .map(|context| {
+                let (sender, _) = oneshot::channel();
+                std::mem::replace(&mut context.sender, ResponseSender::Oneshot(sender))
+            })
+            .collect()
+    }
+
     fn register_handler(&self, response_context: SenderContext) -> u32 {
         let mut map = self.opaque_map.lock().unwrap();
 
@@ -165,13 +190,18 @@ impl Client {
         opaque
     }
 
-    async fn drain_opaque_map(opaque_map: Arc<std::sync::Mutex<OpaqueMap>>) {
+    async fn drain_opaque_map(
+        opaque_map: Arc<std::sync::Mutex<OpaqueMap>>,
+        close_state: &CloseState,
+    ) {
         let mut senders = vec![];
         {
             let mut guard = opaque_map.lock().unwrap();
             guard.drain().for_each(|(_, v)| {
                 senders.push(v);
             });
+            // Under the lock, so a second drain, which finds the map empty, cannot record 0 first.
+            close_state.in_flight.get_or_init(|| senders.len());
         }
 
         for sender in senders {
@@ -186,19 +216,38 @@ impl Client {
     }
 
     async fn on_read_loop_close(
-        client_id: &str,
+        opts: ReadLoopOptions,
         stream: FramedRead<ReadHalf<Box<dyn Stream>>, KeyValueCodec>,
         opaque_map: Arc<std::sync::Mutex<OpaqueMap>>,
-        on_read_loop_close: OnReadLoopCloseHandler,
-        graceful: bool,
+        reason: ReadLoopCloseReason,
     ) {
         drop(stream);
 
-        Self::drain_opaque_map(opaque_map).await;
+        let graceful = opts.closed.load(Ordering::SeqCst) || opts.on_close_cancel.is_cancelled();
+        let reason = if graceful {
+            ReadLoopCloseReason::Local
+        } else {
+            reason
+        };
+        // Set before draining, so a request failing as closed in flight can find the reason.
+        let reason = opts.close_state.reason.get_or_init(|| reason).clone();
 
+        Self::drain_opaque_map(opaque_map, &opts.close_state).await;
+
+        let closed = ReadLoopClosed {
+            reason,
+            in_flight: opts
+                .close_state
+                .in_flight
+                .get()
+                .copied()
+                .unwrap_or_default(),
+        };
+
+        let client_id = &opts.client_id;
         // If the client is being shut down, the receiver may have already been dropped
         // (e.g. the owning kvclient is tearing down too), which is expected and not an error.
-        if on_read_loop_close.send(()).is_err() && !graceful {
+        if opts.on_read_close_handler.send(closed).is_err() && !graceful {
             warn!("{} failed to notify read loop closure", &client_id);
         }
 
@@ -213,7 +262,7 @@ impl Client {
         loop {
             select! {
                 (_) = opts.on_close_cancel.cancelled() => {
-                    Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.on_read_close_handler, true).await;
+                    Self::on_read_loop_close(opts, stream, opaque_map, ReadLoopCloseReason::Local).await;
                     return;
                 },
                 (next) = stream.next() => {
@@ -298,16 +347,14 @@ impl Client {
                                     drop(requests);
                                 }
                                 Err(e) => {
-                                    warn!("{} failed to read frame {}", opts.client_id, user_data(&e));
-                                    let graceful = opts.closed.load(Ordering::SeqCst) || opts.on_close_cancel.is_cancelled();
-                                    Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.on_read_close_handler, graceful).await;
+                                    debug!("{} failed to read frame {}", opts.client_id, user_data(&e));
+                                    Self::on_read_loop_close(opts, stream, opaque_map, ReadLoopCloseReason::Error(Arc::new(e))).await;
                                     return;
                                 }
                             }
                         }
                         None => {
-                            let graceful = opts.closed.load(Ordering::SeqCst) || opts.on_close_cancel.is_cancelled();
-                            Self::on_read_loop_close(&opts.client_id, stream, opaque_map, opts.on_read_close_handler, graceful).await;
+                            Self::on_read_loop_close(opts, stream, opaque_map, ReadLoopCloseReason::RemoteClosed).await;
                             return;
                         }
                     }
@@ -377,6 +424,8 @@ impl Dispatcher for Client {
 
         let closed = Arc::new(AtomicBool::new(false));
         let read_closed = Arc::clone(&closed);
+        let close_state = Arc::new(CloseState::default());
+        let read_close_state = Arc::clone(&close_state);
 
         tokio::spawn(async move {
             Client::read_loop(
@@ -392,6 +441,7 @@ impl Dispatcher for Client {
                     local_addr,
                     peer_addr,
                     closed: read_closed,
+                    close_state: read_close_state,
                 },
             )
             .await;
@@ -410,6 +460,7 @@ impl Dispatcher for Client {
             peer_addr,
 
             closed,
+            close_state,
         }
     }
 
@@ -473,7 +524,7 @@ impl Dispatcher for Client {
             return Ok(());
         }
 
-        info!("Closing client {}", self.client_id);
+        debug!("Closing client {}", self.client_id);
 
         let mut close_err = None;
         let mut writer = self.writer.lock().await;
@@ -484,7 +535,7 @@ impl Dispatcher for Client {
             }
         };
 
-        Self::drain_opaque_map(self.opaque_map.clone()).await;
+        Self::drain_opaque_map(self.opaque_map.clone(), &self.close_state).await;
 
         if let Some(e) = close_err {
             return Err(Error::new_close_error(e.to_string(), Box::new(e)));
@@ -492,10 +543,14 @@ impl Dispatcher for Client {
 
         Ok(())
     }
+
+    fn read_loop_close_reason(&self) -> Option<ReadLoopCloseReason> {
+        self.close_state.reason.get().cloned()
+    }
 }
 
 impl Drop for Client {
     fn drop(&mut self) {
-        info!("Dropping client {}", self.client_id);
+        debug!("Dropping client {}", self.client_id);
     }
 }

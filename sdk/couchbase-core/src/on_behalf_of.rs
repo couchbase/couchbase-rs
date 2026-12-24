@@ -39,10 +39,22 @@ impl OnBehalfOfInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum OboPasswordOrDomain {
     Password(String),
     Domain(String),
+}
+
+impl std::fmt::Debug for OboPasswordOrDomain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OboPasswordOrDomain::Password(_) => f
+                .debug_tuple("Password")
+                .field(&crate::secret::Secret)
+                .finish(),
+            OboPasswordOrDomain::Domain(domain) => f.debug_tuple("Domain").field(domain).finish(),
+        }
+    }
 }
 
 impl TryFrom<OnBehalfOfInfo> for httpx::request::OnBehalfOfInfo {

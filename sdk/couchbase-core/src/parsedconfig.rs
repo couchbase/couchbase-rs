@@ -17,9 +17,12 @@
  */
 
 use crate::clusterlabels::ClusterLabels;
+use crate::config_topology::{ConfigSource, Revision, TopologySummary};
 use crate::vbucketmap::VbucketMap;
+use bytes::Bytes;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 #[non_exhaustive]
@@ -149,6 +152,13 @@ pub(crate) struct ParsedConfig {
     pub features: Vec<ParsedConfigFeature>,
 
     pub cluster_labels: Option<ClusterLabels>,
+
+    /// The config as the server sent it, for logging.
+    pub raw: Bytes,
+    /// Which node sent it, and how.
+    pub source: Option<ConfigSource>,
+    /// The fields the topology change categories compare.
+    pub topology: Arc<TopologySummary>,
 }
 
 impl Default for ParsedConfig {
@@ -161,11 +171,21 @@ impl Default for ParsedConfig {
             nodes: vec![],
             features: vec![],
             cluster_labels: None,
+            raw: Bytes::new(),
+            source: None,
+            topology: Arc::default(),
         }
     }
 }
 
 impl ParsedConfig {
+    pub(crate) fn revision(&self) -> Revision {
+        Revision {
+            epoch: self.rev_epoch,
+            rev: self.rev_id,
+        }
+    }
+
     pub fn is_versioned(&self) -> bool {
         self.rev_epoch > 0 && self.rev_id > 0
     }

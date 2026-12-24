@@ -18,6 +18,7 @@
 
 use crate::cbconfig;
 use crate::cbconfig::TerseConfig;
+use crate::config_topology::ConfigMechanism;
 use crate::configfetcher::ConfigFetcherMemd;
 use crate::configmanager::ConfigVersion;
 use crate::configparser::ConfigParser;
@@ -135,19 +136,25 @@ impl<M: KvEndpointClientManager> ConfigWatcherMemdInner<M> {
 
             let parsed_config = match self
                 .config_fetcher
-                .poll_one(&endpoint, rev_id, rev_epoch, |client| {
-                    // If notif brief is supported then we don't actually need to poll.
-                    let supported =
-                        client.has_feature(HelloFeature::ClusterMapChangeNotificationBrief);
-                    if !supported {
-                        debug!(
+                .poll_one(
+                    &endpoint,
+                    rev_id,
+                    rev_epoch,
+                    ConfigMechanism::Poll,
+                    |client| {
+                        // If notif brief is supported then we don't actually need to poll.
+                        let supported =
+                            client.has_feature(HelloFeature::ClusterMapChangeNotificationBrief);
+                        if !supported {
+                            debug!(
                             "Polling config from {} with rev_id: {rev_id}, rev_epoch: {rev_epoch}",
                             system_data(&endpoint)
                         );
-                    }
+                        }
 
-                    supported
-                })
+                        supported
+                    },
+                )
                 .await
             {
                 Ok(c) => c,

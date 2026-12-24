@@ -16,7 +16,9 @@
  *
  */
 use crate::authenticator::Authenticator;
+use crate::connection_outcome::CloseReason;
 use crate::error;
+use crate::kv_connection_log::OpenReason;
 use crate::kvclient::{KvClient, KvClientBootstrapOptions, UnsolicitedPacketSender};
 use crate::kvclient_babysitter::{KvClientBabysitter, KvTarget};
 use crate::kvclient_ops::KvClientOps;
@@ -36,6 +38,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, trace};
 use uuid::Uuid;
 
@@ -49,10 +52,13 @@ pub(crate) trait KvEndpointClientManager: Sized + Send + Sync {
         &self,
         endpoint: &str,
     ) -> impl Future<Output = error::Result<Arc<Self::Client>>> + Send;
+    /// `rev` is the config revision `(epoch, id)` the endpoints come from, for the reason
+    /// connections open or close; `None` for the agent's first config.
     fn update_endpoints(
         &self,
         endpoints: HashMap<String, KvTarget>,
         add_only: bool,
+        rev: Option<(i64, i64)>,
     ) -> impl Future<Output = error::Result<()>> + Send;
     fn update_auth(&self, authenticator: Authenticator) -> impl Future<Output = ()> + Send;
     fn ping_all_clients(
@@ -80,6 +86,8 @@ pub(crate) struct KvEndpointClientManagerOptions {
     pub unsolicited_packet_tx: Option<UnsolicitedPacketSender>,
     pub orphan_handler: Option<OrphanResponseHandler>,
     pub tracing: Arc<TracingComponent>,
+    /// See `ConnectionLogContext::sdk_shutdown`.
+    pub sdk_shutdown: CancellationToken,
 
     pub endpoints: HashMap<String, KvTarget>,
     pub authenticator: Authenticator,
@@ -121,6 +129,7 @@ where
     unsolicited_packet_tx: Option<UnsolicitedPacketSender>,
     orphan_handler: Option<OrphanResponseHandler>,
     tracing: Arc<TracingComponent>,
+    sdk_shutdown: CancellationToken,
 
     slow_state: Arc<Mutex<KvEndpointClientManagerSlowState<P, K>>>,
     fast_state: ArcSwap<KvEndpointClientManagerFastState<P, K>>,
@@ -155,12 +164,13 @@ where
             unsolicited_packet_tx: opts.unsolicited_packet_tx,
             orphan_handler: opts.orphan_handler,
             tracing: opts.tracing,
+            sdk_shutdown: opts.sdk_shutdown,
 
             slow_state: Arc::new(Mutex::new(slow_state)),
             fast_state: ArcSwap::from_pointee(fast_state),
         };
 
-        mgr.update_endpoints(opts.endpoints, false).await?;
+        mgr.update_endpoints(opts.endpoints, false, None).await?;
 
         Ok(mgr)
     }
@@ -195,6 +205,7 @@ where
         &self,
         endpoints: HashMap<String, KvTarget>,
         add_only: bool,
+        rev: Option<(i64, i64)>,
     ) -> error::Result<()> {
         debug!(
             "Kvclientmanager {} updating endpoints to [{}]",
@@ -211,6 +222,11 @@ where
 
         let mut new_pools = HashMap::new();
 
+        let open_reason = match rev {
+            Some((rev_epoch, rev_id)) => OpenReason::NodeAdded { rev_epoch, rev_id },
+            None => OpenReason::Bootstrap,
+        };
+
         for (endpoint, target) in endpoints.into_iter() {
             let old_pool = old_pools.remove(&endpoint);
             let pool = if let Some(old_pool) = old_pool {
@@ -219,7 +235,7 @@ where
                 old_pool
             } else {
                 let pool_id = Uuid::new_v4().to_string();
-                info!(
+                debug!(
                     "Kvclientmanager {} creating pool {}",
                     not_sensitive(&self.id),
                     &pool_id
@@ -238,6 +254,8 @@ where
                     unsolicited_packet_tx: self.unsolicited_packet_tx.clone(),
                     orphan_handler: self.orphan_handler.clone(),
                     tracing: self.tracing.clone(),
+                    open_reason,
+                    sdk_shutdown: self.sdk_shutdown.clone(),
                 })
                 .await;
 
@@ -255,9 +273,13 @@ where
                 new_pools.insert(endpoint, pool);
             }
         } else {
+            let reason = match rev {
+                Some((rev_epoch, rev_id)) => CloseReason::NodeRemoved { rev_epoch, rev_id },
+                None => CloseReason::Shutdown,
+            };
             for pool in old_pools.into_values() {
                 let id = pool.id();
-                if let Err(e) = pool.close().await {
+                if let Err(e) = pool.close(reason.clone()).await {
                     debug!(
                         "Failed to close pool {}: {}",
                         not_sensitive(&id),
@@ -348,7 +370,7 @@ where
     K: KvClient,
 {
     fn drop(&mut self) {
-        info!(
+        debug!(
             "Dropping StdKvEndpointClientManager {}",
             not_sensitive(&self.id)
         );
@@ -358,11 +380,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticator::PasswordAuthenticator;
+    use crate::kvclient::tests::options;
     use crate::kvclient::StdKvClient;
     use crate::kvclient_babysitter::StdKvClientBabysitter;
     use crate::kvclientpool::StdKvClientPool;
     use crate::memdx::client::Client;
+    use tokio::sync::mpsc;
 
     type Manager = StdKvEndpointClientManager<
         StdKvClientPool<StdKvClientBabysitter<StdKvClient<Client>>, StdKvClient<Client>>,
@@ -370,6 +393,8 @@ mod tests {
     >;
 
     async fn new_manager(endpoints: HashMap<String, KvTarget>) -> Manager {
+        let (tx, _rx) = mpsc::channel(1);
+        let client_opts = options(1, tx);
         Manager::new(KvEndpointClientManagerOptions {
             id: "test".to_string(),
             on_close_handler: Arc::new(|_| {}),
@@ -377,24 +402,13 @@ mod tests {
             num_pool_connections: 1,
             connect_throttle_period: Duration::from_millis(10),
             disable_decompression: false,
-            bootstrap_options: KvClientBootstrapOptions {
-                client_name: "test".to_string(),
-                disable_error_map: true,
-                disable_mutation_tokens: true,
-                disable_server_durations: true,
-                on_err_map_fetched: None,
-                tcp_keep_alive_time: Duration::from_secs(60),
-                auth_mechanisms: vec![],
-                connect_timeout: Duration::from_secs(5),
-            },
+            bootstrap_options: client_opts.bootstrap_options,
             unsolicited_packet_tx: None,
             orphan_handler: None,
             tracing: Default::default(),
+            sdk_shutdown: Default::default(),
             endpoints,
-            authenticator: Authenticator::PasswordAuthenticator(PasswordAuthenticator {
-                username: "user".to_string(),
-                password: "pass".to_string(),
-            }),
+            authenticator: client_opts.authenticator,
             selected_bucket: None,
         })
         .await

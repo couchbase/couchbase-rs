@@ -230,11 +230,20 @@ pub struct DeleteGroupOptions<'a> {
     pub group_name: &'a str,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ChangePasswordOptions<'a> {
     pub on_behalf_of_info: Option<&'a OnBehalfOfInfo>,
     pub new_password: &'a str,
+}
+
+impl std::fmt::Debug for ChangePasswordOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangePasswordOptions")
+            .field("on_behalf_of_info", &self.on_behalf_of_info)
+            .field("new_password", &crate::secret::Secret)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

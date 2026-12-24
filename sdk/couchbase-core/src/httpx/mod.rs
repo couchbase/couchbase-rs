@@ -17,6 +17,7 @@
  */
 
 pub mod client;
+pub(crate) mod connection_log;
 pub mod decoder;
 pub mod error;
 pub mod raw_json_row_streamer;

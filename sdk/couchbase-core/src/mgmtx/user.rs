@@ -96,7 +96,7 @@ impl Group {
     }
 }
 
-#[derive(Debug, Clone, PartialOrd, Eq, PartialEq)]
+#[derive(Clone, PartialOrd, Eq, PartialEq)]
 pub struct User {
     pub username: String,
     pub display_name: String,
@@ -104,6 +104,18 @@ pub struct User {
     pub roles: Vec<Role>,
 
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("groups", &self.groups)
+            .field("roles", &self.roles)
+            .field("password", &crate::secret::optional(&self.password))
+            .finish()
+    }
 }
 
 impl User {

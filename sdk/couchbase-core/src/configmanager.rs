@@ -18,6 +18,9 @@
 
 use crate::agent::AgentInner;
 use crate::cbconfig::TerseConfig;
+use crate::config_topology::{
+    diff, log_config_change, log_older_config, ConfigMechanism, ConfigScope,
+};
 use crate::configfetcher::{ConfigFetcherMemd, ConfigFetcherMemdOptions};
 use crate::configparser::ConfigParser;
 use crate::configwatcher::{ConfigWatcherMemd, ConfigWatcherMemdConfig, ConfigWatcherMemdOptions};
@@ -35,6 +38,72 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
+
+fn bucket_type_changed(a: &Option<ParsedConfigBucket>, b: &Option<ParsedConfigBucket>) -> bool {
+    match (a, b) {
+        (None, None) => false,
+        (Some(_), None) | (None, Some(_)) => true,
+        (Some(a_bucket), Some(b_bucket)) => a_bucket.bucket_type != b_bucket.bucket_type,
+    }
+}
+
+/// Makes `parsed_config` the latest config if it is newer, and returns it. Logs once the lock is
+/// released.
+fn handle_config(
+    mut latest_config: MutexGuard<ParsedConfig>,
+    parsed_config: ParsedConfig,
+    latest_version_tx: &watch::Sender<ConfigVersion>,
+    scope: &ConfigScope,
+) -> Option<ParsedConfig> {
+    // A changed bucket type (a bucket takeover) replaces the config whatever its revision.
+    let ordering = if bucket_type_changed(&parsed_config.bucket, &latest_config.bucket) {
+        Some(Ordering::Greater)
+    } else {
+        parsed_config.partial_cmp(latest_config.deref())
+    };
+    match ordering {
+        Some(Ordering::Greater) => {
+            let changes = diff(&latest_config.topology, &parsed_config.topology);
+            let old_revision = latest_config.revision();
+            *latest_config = parsed_config.clone();
+            drop(latest_config);
+
+            log_config_change(
+                scope,
+                old_revision,
+                parsed_config.revision(),
+                &changes,
+                parsed_config.source.as_ref(),
+                &parsed_config.raw,
+            );
+
+            if let Err(e) = latest_version_tx.send(ConfigVersion {
+                rev_epoch: parsed_config.rev_epoch,
+                rev_id: parsed_config.rev_id,
+            }) {
+                warn!(
+                    "Failed to update config watcher with latest version: {}",
+                    user_data(&e)
+                );
+            }
+
+            Some(parsed_config)
+        }
+        Some(Ordering::Less) => {
+            let current = latest_config.revision();
+            drop(latest_config);
+            log_older_config(
+                scope,
+                current,
+                parsed_config.revision(),
+                parsed_config.source.as_ref(),
+            );
+            None
+        }
+        // Every node sends the same config, so these are constant noise.
+        _ => None,
+    }
+}
 
 pub(crate) trait ConfigManager: Sized + Send + Sync {
     fn watch(&self) -> watch::Receiver<ParsedConfig>;
@@ -63,6 +132,7 @@ pub(crate) struct ConfigManagerMemdOptions<M: KvEndpointClientManager> {
     pub first_config: ParsedConfig,
     pub kv_client_manager: Arc<M>,
     pub fetch_timeout: Duration,
+    pub bucket_name: Option<String>,
 }
 
 pub(crate) struct ConfigManagerMemd<M: KvEndpointClientManager> {
@@ -81,6 +151,8 @@ pub(crate) struct ConfigManagerMemdInner<M: KvEndpointClientManager> {
     bucket: Mutex<Option<ParsedConfigBucket>>,
 
     on_new_config_tx: watch::Sender<ParsedConfig>,
+
+    scope: ConfigScope,
 
     // When this gets dropped it cancels the wrapped CancellationToken.
     watcher_shutdown_guard: tokio_util::sync::DropGuard,
@@ -135,7 +207,13 @@ impl<M: KvEndpointClientManager + 'static> ConfigManagerMemdInner<M> {
             } else {
                 let parsed_config = match self
                     .fetcher
-                    .poll_one(&endpoint_id, latest_rev_id, latest_rev_epoch, |_c| false)
+                    .poll_one(
+                        &endpoint_id,
+                        latest_rev_id,
+                        latest_rev_epoch,
+                        ConfigMechanism::Push,
+                        |_c| false,
+                    )
                     .await
                 {
                     Ok(c) => c,
@@ -150,10 +228,11 @@ impl<M: KvEndpointClientManager + 'static> ConfigManagerMemdInner<M> {
                 };
 
                 if let Some(parsed_config) = parsed_config {
-                    if let Some(cfg) = Self::handle_config(
+                    if let Some(cfg) = handle_config(
                         self.latest_config.lock().unwrap(),
                         parsed_config,
-                        self.latest_version_tx.clone(),
+                        &self.latest_version_tx,
+                        &self.scope,
                     ) {
                         self.performing_out_of_band_fetch
                             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -185,68 +264,12 @@ impl<M: KvEndpointClientManager + 'static> ConfigManagerMemdInner<M> {
     }
 
     pub fn out_of_band_config(&self, parsed_config: ParsedConfig) -> Option<ParsedConfig> {
-        Self::handle_config(
+        handle_config(
             self.latest_config.lock().unwrap(),
             parsed_config,
-            self.latest_version_tx.clone(),
+            &self.latest_version_tx,
+            &self.scope,
         )
-    }
-
-    fn handle_config(
-        mut latest_config: MutexGuard<ParsedConfig>,
-        parsed_config: ParsedConfig,
-        latest_version_tx: watch::Sender<ConfigVersion>,
-    ) -> Option<ParsedConfig> {
-        if Self::can_update_config(&parsed_config, latest_config.deref()) {
-            let new_latest_version = ConfigVersion {
-                rev_epoch: parsed_config.rev_epoch,
-                rev_id: parsed_config.rev_id,
-            };
-            *latest_config = parsed_config.clone();
-            drop(latest_config);
-
-            if let Err(e) = latest_version_tx.send(new_latest_version) {
-                warn!(
-                    "Failed to update config watcher with latest version: {}",
-                    user_data(&e)
-                );
-            }
-
-            return Some(parsed_config);
-        }
-
-        None
-    }
-
-    fn bucket_type_changed(a: &Option<ParsedConfigBucket>, b: &Option<ParsedConfigBucket>) -> bool {
-        match (a, b) {
-            (None, None) => false,
-            (Some(_), None) | (None, Some(_)) => true,
-            (Some(a_bucket), Some(b_bucket)) => a_bucket.bucket_type != b_bucket.bucket_type,
-        }
-    }
-
-    fn can_update_config(new_config: &ParsedConfig, old_config: &ParsedConfig) -> bool {
-        if Self::bucket_type_changed(&new_config.bucket, &old_config.bucket) {
-            debug!(
-                "Switching config due to changed bucket type (bucket takeover) old: {:?} new: {:?}",
-                metadata(&old_config.bucket),
-                metadata(&new_config.bucket)
-            );
-            return true;
-        } else if let Some(cmp) = new_config.partial_cmp(old_config) {
-            if cmp == Ordering::Less {
-                debug!("Skipping config due to new config being an older revision old: rev_epoch={}, rev_id={} new: rev_epoch={}, rev_id={}",
-                    old_config.rev_epoch, old_config.rev_id, new_config.rev_epoch, new_config.rev_id);
-            } else if cmp == Ordering::Equal {
-                debug!("Skipping config due to matching revisions old: rev_epoch={}, rev_id={} new: rev_epoch={}, rev_id={}",
-                    old_config.rev_epoch, old_config.rev_id, new_config.rev_epoch, new_config.rev_id);
-            } else {
-                return true;
-            }
-        }
-
-        false
     }
 
     pub fn start_watcher(&self, watcher_shutdown: CancellationToken) {
@@ -254,16 +277,15 @@ impl<M: KvEndpointClientManager + 'static> ConfigManagerMemdInner<M> {
         let latest_version_tx = self.latest_version_tx.clone();
         let guard = self.latest_config.clone();
         let new_config_tx = self.on_new_config_tx.clone();
+        let scope = self.scope.clone();
 
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(cfg) => {
-                        if let Some(new_cfg) = Self::handle_config(
-                            guard.lock().unwrap(),
-                            cfg,
-                            latest_version_tx.clone(),
-                        ) {
+                        if let Some(new_cfg) =
+                            handle_config(guard.lock().unwrap(), cfg, &latest_version_tx, &scope)
+                        {
                             new_config_tx.send_replace(new_cfg);
                         }
                     }
@@ -294,9 +316,11 @@ impl<M: KvEndpointClientManager + 'static> ConfigManagerMemd<M> {
 
         let (latest_version_tx, latest_version_rx) = watch::channel(latest_version.clone());
 
+        let scope = ConfigScope::new(opts.bucket_name);
         let fetcher = Arc::new(ConfigFetcherMemd::new(ConfigFetcherMemdOptions {
             kv_client_manager: opts.kv_client_manager,
             fetch_timeout: opts.fetch_timeout,
+            scope: scope.clone(),
         }));
         let watcher = Arc::new(ConfigWatcherMemd::new(
             ConfigWatcherMemdConfig {
@@ -328,6 +352,8 @@ impl<M: KvEndpointClientManager + 'static> ConfigManagerMemd<M> {
             bucket: Mutex::new(bucket),
 
             on_new_config_tx,
+
+            scope,
 
             watcher_shutdown_guard,
         });
@@ -361,5 +387,157 @@ impl<M: KvEndpointClientManager + 'static> ConfigManager for ConfigManagerMemd<M
 
     fn out_of_band_config(&self, config: ParsedConfig) -> Option<ParsedConfig> {
         self.inner.out_of_band_config(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config_topology::tests::bucket_config;
+    use crate::config_topology::ConfigSource;
+    use crate::configparser::ConfigParser;
+    use crate::log_redaction::tests::ScopedLogRedaction;
+    use crate::test_support::{at_level, capture_logs};
+    use serde_json::{json, Value};
+
+    fn config(edit: impl FnOnce(&mut Value)) -> ParsedConfig {
+        let mut value = bucket_config();
+        edit(&mut value);
+        ConfigParser::parse_received_config(
+            &serde_json::to_vec(&value).unwrap(),
+            "10.0.0.1",
+            ConfigSource::new("10.0.0.2:11210", ConfigMechanism::Push),
+            &ConfigScope::default(),
+        )
+        .unwrap()
+    }
+
+    /// Hands `received` to `handle_config` with `latest` as the latest config, and returns what
+    /// it accepted, the revision it left as the latest, and the lines it logged.
+    fn handle(
+        latest: ParsedConfig,
+        received: ParsedConfig,
+    ) -> (Option<ParsedConfig>, i64, Vec<String>) {
+        let latest = Mutex::new(latest);
+        let (tx, _rx) = watch::channel(ConfigVersion {
+            rev_epoch: 0,
+            rev_id: 0,
+        });
+        let scope = ConfigScope::new(Some("travel-sample".to_string()));
+        let (accepted, lines) =
+            capture_logs(|| handle_config(latest.lock().unwrap(), received, &tx, &scope));
+        let rev = latest.lock().unwrap().rev_id;
+        (accepted, rev, lines)
+    }
+
+    #[test]
+    fn a_newer_config_with_a_meaningful_change_is_info() {
+        let _redaction = ScopedLogRedaction::new(false);
+        let (accepted, rev, lines) = handle(
+            config(|_| {}),
+            config(|c| {
+                c["rev"] = json!(11);
+                c["vBucketServerMap"]["vBucketMapForward"] = json!([[1, 0], [0, 1]]);
+            }),
+        );
+
+        assert_eq!(accepted.map(|c| c.rev_id), Some(11));
+        assert_eq!(rev, 11);
+        let info = at_level(&lines, "INFO");
+        assert_eq!(info.len(), 1, "{lines:?}");
+        assert!(
+            info[0].contains(
+                "Change to config for bucket [travel-sample] (revision 1.10 -> 1.11) \
+                 [FAST_FORWARD_MAP] from 10.0.0.2:11210 (push): {"
+            ),
+            "{}",
+            info[0]
+        );
+    }
+
+    #[test]
+    fn a_partition_map_only_change_is_debug() {
+        let (accepted, _, lines) = handle(
+            config(|_| {}),
+            config(|c| {
+                c["rev"] = json!(11);
+                c["vBucketServerMap"]["vBucketMap"] = json!([[1, 0], [0, 1]]);
+            }),
+        );
+
+        assert!(accepted.is_some());
+        assert!(at_level(&lines, "INFO").is_empty(), "{lines:?}");
+        let debug = at_level(&lines, "DEBUG");
+        assert_eq!(debug.len(), 1, "{lines:?}");
+        assert!(debug[0].contains("[PARTITION_MAP]"), "{}", debug[0]);
+    }
+
+    #[test]
+    fn the_same_revision_is_ignored_silently() {
+        let (accepted, rev, lines) = handle(config(|_| {}), config(|_| {}));
+        assert!(accepted.is_none());
+        assert_eq!(rev, 10);
+        assert!(lines.is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn an_older_revision_is_ignored_at_debug() {
+        let _redaction = ScopedLogRedaction::new(false);
+        let (accepted, rev, lines) = handle(config(|_| {}), config(|c| c["rev"] = json!(9)));
+        assert!(accepted.is_none());
+        assert_eq!(rev, 10);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            at_level(&lines, "DEBUG")[0].ends_with(
+                "Ignored config for bucket [travel-sample] from 10.0.0.2:11210: revision 1.9 \
+                 is older than current 1.10"
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_bucket_takeover_is_accepted_and_logged() {
+        // The new config is a cluster-level one at an older revision: the bucket type changed.
+        let (accepted, _, lines) = handle(
+            config(|_| {}),
+            config(|c| {
+                c["rev"] = json!(9);
+                let obj = c.as_object_mut().unwrap();
+                obj.remove("name");
+                obj.remove("nodeLocator");
+            }),
+        );
+        assert!(accepted.is_some());
+        let info = at_level(&lines, "INFO");
+        assert_eq!(info.len(), 1, "{lines:?}");
+        assert!(info[0].contains("LOCATOR"), "{}", info[0]);
+    }
+
+    #[test]
+    fn the_lock_is_released_before_logging() {
+        // A subscriber that takes the lock while logging would deadlock if it were still held.
+        let latest = Arc::new(Mutex::new(config(|_| {})));
+        let (tx, _rx) = watch::channel(ConfigVersion {
+            rev_epoch: 0,
+            rev_id: 0,
+        });
+        let probe = latest.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || {
+                assert!(
+                    probe.try_lock().is_ok(),
+                    "logged while holding the config lock"
+                );
+                std::io::sink()
+            })
+            .finish();
+        let newer = config(|c| c["rev"] = json!(11));
+        let older = config(|c| c["rev"] = json!(5));
+        tracing::subscriber::with_default(subscriber, || {
+            handle_config(latest.lock().unwrap(), newer, &tx, &ConfigScope::default());
+            handle_config(latest.lock().unwrap(), older, &tx, &ConfigScope::default());
+        });
     }
 }

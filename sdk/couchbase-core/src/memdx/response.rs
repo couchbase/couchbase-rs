@@ -16,6 +16,7 @@
  *
  */
 
+use crate::connection_outcome::StageTimings;
 use std::io::{Cursor, Read};
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ use crate::memdx::ops_core::OpsCore;
 use crate::memdx::ops_crud::OpsCrud;
 use crate::memdx::status::Status;
 use crate::memdx::subdoc::{SubDocResult, SubdocDocFlag};
+use crate::secret::Secret;
 use byteorder::{BigEndian, ReadBytesExt};
 use bytes::Buf;
 
@@ -103,14 +105,13 @@ impl TryFromClientResponse for SelectBucketResponse {
         let packet = resp.packet();
         let status = packet.status;
         if status != Status::Success {
-            if status == Status::AccessError || status == Status::KeyNotFound {
-                return Err(ServerError::new(
-                    ServerErrorKind::UnknownBucketName,
-                    packet.op_code,
-                    status,
-                    packet.opaque,
-                )
-                .into());
+            let kind = match status {
+                Status::AccessError => Some(ServerErrorKind::UnknownBucketName),
+                Status::KeyNotFound => Some(ServerErrorKind::BucketNotOnNode),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                return Err(ServerError::new(kind, packet.op_code, status, packet.opaque).into());
             }
             return Err(OpsCore::decode_error(&packet));
         }
@@ -119,10 +120,19 @@ impl TryFromClientResponse for SelectBucketResponse {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SASLAuthResponse {
     pub needs_more_steps: bool,
     pub payload: Bytes,
+}
+
+impl std::fmt::Debug for SASLAuthResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SASLAuthResponse")
+            .field("needs_more_steps", &self.needs_more_steps)
+            .field("payload", &Secret)
+            .finish()
+    }
 }
 
 impl TryFromClientResponse for SASLAuthResponse {
@@ -147,10 +157,19 @@ impl TryFromClientResponse for SASLAuthResponse {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SASLStepResponse {
     pub needs_more_steps: bool,
     pub payload: Bytes,
+}
+
+impl std::fmt::Debug for SASLStepResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SASLStepResponse")
+            .field("needs_more_steps", &self.needs_more_steps)
+            .field("payload", &Secret)
+            .finish()
+    }
 }
 
 impl TryFromClientResponse for SASLStepResponse {
@@ -240,6 +259,7 @@ pub struct BootstrapResult {
     pub hello: Option<HelloResponse>,
     pub error_map: Option<GetErrorMapResponse>,
     pub cluster_config: Option<GetClusterConfigResponse>,
+    pub timings: StageTimings,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -1616,5 +1636,62 @@ impl TryFromClientResponse for PingResponse {
 impl TraceAttributes for PingResponse {
     fn server_duration(&self) -> Option<Duration> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memdx::error::ErrorKind;
+    use crate::memdx::magic::Magic;
+    use crate::memdx::opcode::OpCode;
+    use crate::memdx::packet::ResponsePacket;
+
+    fn response(op_code: OpCode, status: Status) -> ClientResponse {
+        ClientResponse::new(ResponsePacket::new(Magic::Res, op_code, 0, status, 1), None)
+    }
+
+    fn server_error_kind(err: &Error) -> &ServerErrorKind {
+        match err.kind() {
+            ErrorKind::Server(e) => e.kind(),
+            other => panic!("expected a server error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn select_bucket_no_access_is_unknown_bucket_name() {
+        let err = <SelectBucketResponse as TryFromClientResponse>::try_from(response(
+            OpCode::SelectBucket,
+            Status::AccessError,
+        ))
+        .unwrap_err();
+        assert_eq!(server_error_kind(&err), &ServerErrorKind::UnknownBucketName);
+    }
+
+    #[test]
+    fn select_bucket_not_found_is_bucket_not_on_node() {
+        let err = <SelectBucketResponse as TryFromClientResponse>::try_from(response(
+            OpCode::SelectBucket,
+            Status::KeyNotFound,
+        ))
+        .unwrap_err();
+        assert_eq!(server_error_kind(&err), &ServerErrorKind::BucketNotOnNode);
+    }
+
+    #[test]
+    fn sasl_auth_error_is_auth() {
+        let err = <SASLAuthResponse as TryFromClientResponse>::try_from(response(
+            OpCode::SASLAuth,
+            Status::AuthError,
+        ))
+        .unwrap_err();
+        assert_eq!(server_error_kind(&err), &ServerErrorKind::Auth);
+
+        let err = <SASLStepResponse as TryFromClientResponse>::try_from(response(
+            OpCode::SASLStep,
+            Status::AuthError,
+        ))
+        .unwrap_err();
+        assert_eq!(server_error_kind(&err), &ServerErrorKind::Auth);
     }
 }

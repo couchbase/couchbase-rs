@@ -80,7 +80,7 @@ impl OpsSASLAuthByName {
                             password.to_string(),
                             None,
                         ),
-                        SASLAuthScramOptions::new(opts.deadline),
+                        SASLAuthScramOptions::new(AuthMechanism::ScramSha1, opts.deadline),
                     )
                     .await
             }
@@ -95,7 +95,7 @@ impl OpsSASLAuthByName {
                             password.to_string(),
                             None,
                         ),
-                        SASLAuthScramOptions::new(opts.deadline),
+                        SASLAuthScramOptions::new(AuthMechanism::ScramSha256, opts.deadline),
                     )
                     .await
             }
@@ -110,7 +110,7 @@ impl OpsSASLAuthByName {
                             password.to_string(),
                             None,
                         ),
-                        SASLAuthScramOptions::new(opts.deadline),
+                        SASLAuthScramOptions::new(AuthMechanism::ScramSha512, opts.deadline),
                     )
                     .await
             }

@@ -169,6 +169,20 @@ impl Error {
         self.inner.source = Some(source.into());
         self
     }
+
+    // The server error is the kind itself, a resource error's cause, or, for an InvalidArgs
+    // status, the source of an invalid argument error.
+    pub(crate) fn server_error(&self) -> Option<&ServerError> {
+        match self.inner.kind.as_ref() {
+            ErrorKind::Server(e) => Some(e),
+            ErrorKind::Resource(e) => Some(&e.cause),
+            _ => self
+                .inner
+                .source
+                .as_ref()
+                .and_then(|s| s.downcast_ref::<ServerError>()),
+        }
+    }
 }
 
 type Source = Box<dyn StdError + Send + Sync>;
@@ -455,7 +469,7 @@ pub enum ServerErrorKind {
     NoBucket,
     Locked,
     NotLocked,
-    Auth { msg: String },
+    Auth,
     RangeError,
     Access,
     RateLimitedNetworkIngress,
@@ -482,12 +496,19 @@ pub enum ServerErrorKind {
     AuthStale,
 
     ConfigNotSet,
+    /// Select bucket NO_ACCESS: the server deliberately does not say whether the bucket exists.
     UnknownBucketName,
+    /// Select bucket NOT_FOUND.
+    BucketNotOnNode,
     CasMismatch,
 
-    Subdoc { error: SubdocError },
+    Subdoc {
+        error: SubdocError,
+    },
 
-    UnknownStatus { status: Status },
+    UnknownStatus {
+        status: Status,
+    },
 }
 
 impl Display for ServerErrorKind {
@@ -504,9 +525,12 @@ impl Display for ServerErrorKind {
             ServerErrorKind::TooBig => write!(f, "too big"),
             ServerErrorKind::UnknownCollectionID => write!(f, "unknown collection id"),
             ServerErrorKind::NoBucket => write!(f, "no bucket selected"),
-            ServerErrorKind::UnknownBucketName => write!(f, "unknown bucket name"),
+            ServerErrorKind::UnknownBucketName => {
+                write!(f, "bucket does not exist or user has no access to it")
+            }
+            ServerErrorKind::BucketNotOnNode => write!(f, "bucket not on node"),
             ServerErrorKind::Access => write!(f, "access error"),
-            ServerErrorKind::Auth { msg } => write!(f, "auth error {msg}"),
+            ServerErrorKind::Auth => write!(f, "authentication error"),
             ServerErrorKind::ConfigNotSet => write!(f, "config not set"),
             ServerErrorKind::UnknownScopeName => write!(f, "scope name unknown"),
             ServerErrorKind::UnknownCollectionName => write!(f, "collection name unknown"),
@@ -774,7 +798,7 @@ impl MetricsName for ServerErrorKind {
             ServerErrorKind::NoBucket => "memdx.NoBucket",
             ServerErrorKind::Locked => "memdx.Locked",
             ServerErrorKind::NotLocked => "memdx.NotLocked",
-            ServerErrorKind::Auth { .. } => "memdx.Auth",
+            ServerErrorKind::Auth => "memdx.Auth",
             ServerErrorKind::RangeError => "memdx.RangeError",
             ServerErrorKind::Access => "memdx.Access",
             ServerErrorKind::RateLimitedNetworkIngress => "memdx.RateLimitedNetworkIngress",
@@ -803,6 +827,7 @@ impl MetricsName for ServerErrorKind {
             ServerErrorKind::AuthStale => "memdx.AuthStale",
             ServerErrorKind::ConfigNotSet => "memdx.ConfigNotSet",
             ServerErrorKind::UnknownBucketName => "memdx.UnknownBucketName",
+            ServerErrorKind::BucketNotOnNode => "memdx.BucketNotOnNode",
             ServerErrorKind::CasMismatch => "memdx.CasMismatch",
             ServerErrorKind::Subdoc { error } => error.kind().metrics_name(),
             ServerErrorKind::UnknownStatus { .. } => "memdx._OTHER",
