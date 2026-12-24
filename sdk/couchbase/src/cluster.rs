@@ -43,7 +43,7 @@ use crate::results::diagnostics::{DiagnosticsResult, PingReport};
 use crate::results::query_results::QueryResult;
 use crate::tracing::{Keyspace, SERVICE_VALUE_QUERY};
 use couchbase_core::create_span;
-use couchbase_core::log_redaction::{not_sensitive, set_log_redaction};
+use couchbase_core::log_redaction::set_log_redaction;
 use std::sync::Arc;
 use tracing::info;
 use tracing::Instrument;
@@ -133,9 +133,6 @@ impl Cluster {
 
         warn_if_logging_disabled();
 
-        info!("SDK Version: {}", env!("CARGO_PKG_VERSION"));
-        // The options name no host, user or bucket: the authenticator renders as its type only.
-        info!("Cluster Options {}", not_sensitive(&opts));
         let client = Arc::new(ClusterClient::connect(conn_str, opts).await?);
 
         let query_client = Arc::new(client.query_client());

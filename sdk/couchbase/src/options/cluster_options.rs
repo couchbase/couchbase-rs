@@ -95,6 +95,9 @@ pub struct ClusterOptions {
     /// Whether to wrap sensitive values in log output in redaction tags. See
     /// [`ClusterOptions::log_redaction`].
     pub log_redaction: Option<bool>,
+    /// How many `Cluster` objects can be open in the process at once before the SDK logs a
+    /// warning. See [`ClusterOptions::max_allowed_instances`].
+    pub max_allowed_instances: Option<usize>,
 }
 
 impl Debug for ClusterOptions {
@@ -109,6 +112,7 @@ impl Debug for ClusterOptions {
             .field("kv_options", &self.kv_options)
             .field("orphan_reporter_options", &self.orphan_reporter_options)
             .field("log_redaction", &self.log_redaction)
+            .field("max_allowed_instances", &self.max_allowed_instances)
             .finish()
     }
 }
@@ -129,6 +133,7 @@ impl ClusterOptions {
             orphan_reporter_options: OrphanReporterOptions::new(),
             default_retry_strategy: None,
             log_redaction: None,
+            max_allowed_instances: None,
         }
     }
 
@@ -244,6 +249,19 @@ impl ClusterOptions {
     /// ```
     pub fn log_redaction(mut self, enabled: bool) -> Self {
         self.log_redaction = Some(enabled);
+        self
+    }
+
+    /// Sets how many `Cluster` objects can be open in the process at once before the SDK logs a
+    /// warning, since opening many clusters, or not dropping them, commonly leaks connections
+    /// and memory.
+    ///
+    /// Clones of a `Cluster` share its connections and count once. A `Cluster` counts from a
+    /// successful [`Cluster::connect`](crate::cluster::Cluster::connect) until its last clone is
+    /// dropped. Raise the limit if the application connects to several clusters on purpose; the
+    /// count is process-wide, so set the same limit on every `Cluster`.
+    pub fn max_allowed_instances(mut self, max_allowed_instances: usize) -> Self {
+        self.max_allowed_instances = Some(max_allowed_instances);
         self
     }
 }
