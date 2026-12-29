@@ -45,7 +45,8 @@ pub struct ClientConfig {
     pub tls_config: Option<TlsConfig>,
     pub idle_connection_timeout: Duration,
     pub max_idle_connections_per_host: Option<usize>,
-    pub tcp_keep_alive_time: Duration,
+    /// The TCP keepalive idle time. `None` turns keepalive off.
+    pub tcp_keep_alive_time: Option<Duration>,
 }
 
 impl ClientConfig {
@@ -93,7 +94,7 @@ pub struct ReqwestClient {
 
     idle_connection_timeout: Duration,
     max_idle_connections_per_host: Option<usize>,
-    tcp_keep_alive_time: Duration,
+    tcp_keep_alive_time: Option<Duration>,
 }
 
 impl ReqwestClient {
@@ -135,6 +136,13 @@ impl ReqwestClient {
             .redirect(Policy::limited(10))
             .pool_idle_timeout(cfg.idle_connection_timeout)
             .tcp_keepalive(cfg.tcp_keep_alive_time);
+
+        if cfg.tcp_keep_alive_time.is_none() {
+            // reqwest's default probe interval and retries would turn keepalive on regardless.
+            builder = builder
+                .tcp_keepalive_interval(None)
+                .tcp_keepalive_retries(None);
+        }
 
         if let Some(max_idle) = cfg.max_idle_connections_per_host {
             builder = builder.pool_max_idle_per_host(max_idle);
