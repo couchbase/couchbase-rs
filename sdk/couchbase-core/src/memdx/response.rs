@@ -207,7 +207,7 @@ impl TryFromClientResponse for SASLListMechsResponse {
         let mechs_list_split = mechs_list_string.split(' ');
         let mut mechs_list = Vec::new();
         for item in mechs_list_split {
-            mechs_list.push(AuthMechanism::try_from(item)?);
+            mechs_list.push(item.parse::<AuthMechanism>()?);
         }
 
         Ok(SASLListMechsResponse {

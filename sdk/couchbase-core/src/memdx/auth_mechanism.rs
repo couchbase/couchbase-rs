@@ -42,10 +42,10 @@ impl From<AuthMechanism> for Vec<u8> {
     }
 }
 
-impl TryFrom<&str> for AuthMechanism {
-    type Error = Error;
+impl std::str::FromStr for AuthMechanism {
+    type Err = Error;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let mech = match value {
             "PLAIN" => AuthMechanism::Plain,
             "SCRAM-SHA1" => AuthMechanism::ScramSha1,
