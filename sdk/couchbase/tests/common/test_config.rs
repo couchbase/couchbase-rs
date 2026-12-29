@@ -135,6 +135,10 @@ pub async fn create_test_cluster() -> TestCluster {
     let test_config = EnvTestConfig::init_from_env().unwrap();
 
     let conn_spec = couchbase_connstr::parse(&test_config.conn_string).unwrap();
+    #[cfg(feature = "dns-srv")]
+    let resolved_conn_spec = couchbase_connstr::resolve(conn_spec, None).await.unwrap();
+    #[cfg(not(feature = "dns-srv"))]
+    let resolved_conn_spec = couchbase_connstr::resolve(conn_spec).await.unwrap();
 
     let test_setup_config = TestSetupConfig {
         default_bucket: test_config.default_bucket,
@@ -143,7 +147,7 @@ pub async fn create_test_cluster() -> TestCluster {
         username: test_config.username,
         password: test_config.password,
         conn_str: test_config.conn_string,
-        resolved_conn_spec: couchbase_connstr::resolve(conn_spec, None).await.unwrap(),
+        resolved_conn_spec,
     };
 
     TestCluster::new(
