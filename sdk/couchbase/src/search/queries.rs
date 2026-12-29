@@ -54,10 +54,10 @@ pub enum MatchOperator {
     And,
 }
 
-impl TryFrom<&str> for MatchOperator {
-    type Error = crate::error::Error;
+impl std::str::FromStr for MatchOperator {
+    type Err = crate::error::Error;
 
-    fn try_from(operator: &str) -> Result<Self, Self::Error> {
+    fn from_str(operator: &str) -> Result<Self, Self::Err> {
         match operator {
             "or" => Ok(MatchOperator::Or),
             "and" => Ok(MatchOperator::And),
@@ -68,6 +68,14 @@ impl TryFrom<&str> for MatchOperator {
                 "invalid match operator",
             )),
         }
+    }
+}
+
+impl TryFrom<&str> for MatchOperator {
+    type Error = crate::error::Error;
+
+    fn try_from(operator: &str) -> Result<Self, Self::Error> {
+        operator.parse()
     }
 }
 
