@@ -272,6 +272,8 @@
 //! Note that the SDK does not typically use feature flags for API stability levels.
 //! Instead, unstable features are commented with **uncommitted** or **volatile**.
 
+#![forbid(unsafe_code)]
+
 extern crate core;
 
 /// The version of this SDK, as declared in its `Cargo.toml`.

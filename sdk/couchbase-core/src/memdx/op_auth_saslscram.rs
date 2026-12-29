@@ -42,12 +42,17 @@ pub trait OpSASLScramEncoder: OpSASLPlainEncoder {
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SASLAuthScramOptions {
+    auth_mechanism: AuthMechanism,
     deadline: Instant,
 }
 
 impl SASLAuthScramOptions {
-    pub fn new(deadline: Instant) -> Self {
-        Self { deadline }
+    /// `auth_mechanism` must match the client's hash.
+    pub fn new(auth_mechanism: AuthMechanism, deadline: Instant) -> Self {
+        Self {
+            auth_mechanism,
+            deadline,
+        }
     }
 }
 
@@ -75,7 +80,7 @@ impl OpsSASLAuthScram {
 
         let req = SASLAuthRequest {
             payload,
-            auth_mechanism: AuthMechanism::ScramSha512,
+            auth_mechanism: opts.auth_mechanism.clone(),
         };
 
         let resp =
@@ -91,7 +96,7 @@ impl OpsSASLAuthScram {
 
         let req = SASLStepRequest {
             payload,
-            auth_mechanism: AuthMechanism::ScramSha512,
+            auth_mechanism: opts.auth_mechanism.clone(),
         };
 
         let resp =
@@ -104,5 +109,103 @@ impl OpsSASLAuthScram {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::memdx::client::{response_channel, ResponseContext};
+    use crate::memdx::client_response::ClientResponse;
+    use crate::memdx::connection::ConnectionType;
+    use crate::memdx::dispatcher::DispatcherOptions;
+    use crate::memdx::magic::Magic;
+    use crate::memdx::op_auth_saslauto::Credentials;
+    use crate::memdx::op_auth_saslbyname::{OpsSASLAuthByName, SASLAuthByNameOptions};
+    use crate::memdx::opcode::OpCode;
+    use crate::memdx::ops_core::OpsCore;
+    use crate::memdx::packet::RequestPacket;
+    use crate::memdx::packet::ResponsePacket;
+    use crate::memdx::pendingop::ClientPendingOp;
+    use crate::memdx::status::Status;
+    use bytes::Bytes;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct RecordingDispatcher {
+        keys: Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl Dispatcher for RecordingDispatcher {
+        fn new(_conn: ConnectionType, _opts: DispatcherOptions) -> Self {
+            unimplemented!()
+        }
+
+        async fn dispatch<'a>(
+            &self,
+            packet: RequestPacket<'a>,
+            _is_persistent: bool,
+            _response_context: Option<ResponseContext>,
+        ) -> Result<ClientPendingOp> {
+            self.keys
+                .lock()
+                .unwrap()
+                .push(packet.key.unwrap_or_default().to_vec());
+            if packet.op_code != OpCode::SASLAuth {
+                return Err(Error::new_protocol_error("not sent"));
+            }
+            let client_first = std::str::from_utf8(packet.value.unwrap()).unwrap();
+            let nonce = client_first.split(",r=").nth(1).unwrap();
+            let mut response =
+                ResponsePacket::new(Magic::Res, OpCode::SASLAuth, 0, Status::AuthContinue, 1);
+            response.value = Some(Bytes::from(format!("r={nonce}server,s=c2FsdA==,i=4096")));
+            let (sender, receiver) = response_channel(false);
+            sender
+                .send(Ok(ClientResponse::new(response, None)))
+                .await
+                .unwrap();
+            Ok(ClientPendingOp::new(1, Arc::default(), receiver, false))
+        }
+
+        async fn close(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn scram_sends_the_selected_mechanism() {
+        for mechanism in [
+            AuthMechanism::ScramSha1,
+            AuthMechanism::ScramSha256,
+            AuthMechanism::ScramSha512,
+        ] {
+            let dispatcher = RecordingDispatcher::default();
+            let _ = OpsSASLAuthByName {}
+                .sasl_auth_by_name(
+                    &OpsCore {},
+                    &dispatcher,
+                    SASLAuthByNameOptions {
+                        credentials: Credentials::UserPass {
+                            username: "user".to_string(),
+                            password: "pass".to_string(),
+                        },
+                        auth_mechanism: mechanism.clone(),
+                        deadline: Instant::now() + Duration::from_secs(1),
+                    },
+                )
+                .await;
+
+            let expected: Vec<u8> = mechanism.into();
+            assert_eq!(
+                *dispatcher.keys.lock().unwrap(),
+                vec![expected.clone(), expected]
+            );
+        }
     }
 }

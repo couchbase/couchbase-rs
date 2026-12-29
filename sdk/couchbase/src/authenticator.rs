@@ -23,7 +23,12 @@
 //! choice is [`PasswordAuthenticator`] for RBAC username/password credentials.
 //! [`CertificateAuthenticator`] is available for client-certificate (mTLS) authentication.
 
+use couchbase_core::log_redaction::not_sensitive;
+use couchbase_core::logging::credential_identity::CredentialIdentity;
 use std::fmt::{Debug, Display};
+use tracing::info;
+
+const REDACTED: &str = "<redacted>";
 
 #[cfg(feature = "native-tls")]
 use tokio_native_tls::native_tls::Identity;
@@ -83,6 +88,23 @@ impl Display for Authenticator {
     }
 }
 
+impl Authenticator {
+    pub(crate) fn identity(&self) -> CredentialIdentity {
+        match self {
+            Authenticator::PasswordAuthenticator(a) => CredentialIdentity::User(a.username.clone()),
+            Authenticator::CertificateAuthenticator(_) => CredentialIdentity::ClientCertificate,
+            Authenticator::JwtAuthenticator(a) => CredentialIdentity::jwt(&a.token),
+        }
+    }
+}
+
+pub(crate) fn log_credentials_updated(identity: &CredentialIdentity) {
+    info!(
+        "Credentials updated: {}",
+        not_sensitive(&identity.for_log())
+    );
+}
+
 /// Authenticates to Couchbase using RBAC username and password credentials.
 ///
 /// This is the most common authentication method. It can be converted into an
@@ -95,12 +117,21 @@ impl Display for Authenticator {
 ///
 /// let auth = PasswordAuthenticator::new("Administrator", "password");
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PasswordAuthenticator {
     /// The RBAC username.
     pub username: String,
     /// The RBAC password.
     pub password: String,
+}
+
+impl Debug for PasswordAuthenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordAuthenticator")
+            .field("username", &self.username)
+            .field("password", &REDACTED)
+            .finish()
+    }
 }
 
 impl PasswordAuthenticator {
@@ -174,12 +205,22 @@ impl From<Authenticator> for couchbase_core::authenticator::Authenticator {
 /// let auth = CertificateAuthenticator::new(certs, key);
 /// ```
 #[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct CertificateAuthenticator {
     /// The client certificate chain (leaf first).
     pub cert_chain: Vec<CertificateDer<'static>>,
     /// The client private key.
     pub private_key: PrivateKeyDer<'static>,
+}
+
+#[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
+impl Debug for CertificateAuthenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertificateAuthenticator")
+            .field("cert_chain_len", &self.cert_chain.len())
+            .field("private_key", &REDACTED)
+            .finish()
+    }
 }
 
 #[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
@@ -266,10 +307,18 @@ impl From<CertificateAuthenticator> for Authenticator {
 ///
 /// let auth = JwtAuthenticator::new("eyJhbGciOiJIUzI1NiIs...");
 /// ```
-#[derive(Debug, Clone, PartialEq, Hash)]
+#[derive(Clone, PartialEq, Hash)]
 pub struct JwtAuthenticator {
     /// The JWT token string.
     pub token: String,
+}
+
+impl Debug for JwtAuthenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JwtAuthenticator")
+            .field("token", &REDACTED)
+            .finish()
+    }
 }
 
 impl JwtAuthenticator {
@@ -284,5 +333,83 @@ impl JwtAuthenticator {
 impl From<JwtAuthenticator> for Authenticator {
     fn from(value: JwtAuthenticator) -> Self {
         Authenticator::JwtAuthenticator(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &str = "S3CR3T";
+
+    fn assert_redacted(value: &impl Debug) {
+        let rendered = format!("{value:?} {value:#?}");
+        assert!(
+            !rendered.contains(SECRET),
+            "secret in Debug output: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+    }
+
+    #[test]
+    fn password_authenticator_debug_hides_password() {
+        let auth = PasswordAuthenticator::new("user", SECRET);
+        assert_redacted(&auth);
+        assert!(format!("{auth:?}").contains("user"));
+    }
+
+    #[test]
+    fn jwt_authenticator_debug_hides_token() {
+        assert_redacted(&JwtAuthenticator::new(SECRET));
+    }
+
+    const HEADER: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
+    const SIGNATURE: &str = "c2lnbmF0dXJlLXNlY3JldA";
+    const SUB_AND_EXP: &str = "eyJzdWIiOiJzdmMtYWNjb3VudCIsImV4cCI6MTc5NjI5NTYwMH0";
+
+    #[test]
+    #[serial_test::serial(log_redaction)]
+    fn credentials_updated_line_never_has_the_credential() {
+        let password: Authenticator = PasswordAuthenticator::new("app-user", SECRET).into();
+        let token = format!("{HEADER}.{SUB_AND_EXP}.{SIGNATURE}");
+        let jwt: Authenticator = JwtAuthenticator::new(token.clone()).into();
+        let malformed: Authenticator = JwtAuthenticator::new(format!("x.{SECRET}.y")).into();
+
+        for redact in [false, true] {
+            couchbase_core::log_redaction::set_log_redaction(redact);
+            let output: Vec<String> = [&password, &jwt, &malformed]
+                .iter()
+                .map(|auth| auth.identity().for_log().to_string())
+                .collect();
+            couchbase_core::log_redaction::set_log_redaction(false);
+
+            let output = output.join("\n");
+            assert!(!output.contains(SECRET), "{output}");
+            for part in token.split('.') {
+                assert!(!output.contains(part), "{output}");
+            }
+            if redact {
+                assert!(output.contains("user [<ud>app-user</ud>]"), "{output}");
+                assert!(
+                    output.contains("subject [<ud>svc-account</ud>]"),
+                    "{output}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
+    #[test]
+    fn certificate_authenticator_debug_hides_private_key() {
+        use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
+
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(SECRET.as_bytes().to_vec()));
+        let auth = CertificateAuthenticator {
+            cert_chain: vec![],
+            private_key: key,
+        };
+        let rendered = format!("{auth:?}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("83, 51"), "{rendered}");
     }
 }

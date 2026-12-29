@@ -18,6 +18,7 @@
 
 use crate::auth_mechanism::AuthMechanism;
 use crate::error::Result;
+use crate::secret::Secret;
 use crate::service_type::ServiceType;
 use std::fmt::{Debug, Display};
 
@@ -42,10 +43,19 @@ impl Display for Authenticator {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct UserPassPair {
     pub username: String,
     pub password: String,
+}
+
+impl Debug for UserPassPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserPassPair")
+            .field("username", &self.username)
+            .field("password", &Secret)
+            .finish()
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]

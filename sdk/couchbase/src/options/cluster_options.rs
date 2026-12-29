@@ -25,11 +25,12 @@
 use crate::authenticator::Authenticator;
 use crate::capella_ca::CAPELLA_CERT;
 use crate::error;
+use couchbase_core::log_redaction::user_data;
 use std::fmt::{Debug, Display, Formatter, Result as FmtResult};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[cfg(feature = "native-tls")]
 use tokio_native_tls::native_tls::Identity;
@@ -672,6 +673,11 @@ impl TlsOptions {
                 builder
                     .with_client_auth_cert(clone.cert_chain, clone.private_key)
                     .map_err(|e| {
+                        warn!(
+                            "Failed to load the client certificate, so no connection can be \
+                             made with it: {}",
+                            user_data(&e)
+                        );
                         error::Error::other_failure(format!(
                             "failed to setup client auth cert: {e}"
                         ))
@@ -722,17 +728,24 @@ impl TlsOptions {
             }
         }
 
-        match auth {
+        let client_certificate = match auth {
             Authenticator::CertificateAuthenticator(a) => {
                 builder.identity(a.identity.clone());
+                true
             }
-            Authenticator::PasswordAuthenticator(_) => {}
-            Authenticator::JwtAuthenticator(_) => {}
+            Authenticator::PasswordAuthenticator(_) | Authenticator::JwtAuthenticator(_) => false,
         };
 
-        builder
-            .build()
-            .map_err(|e| error::Error::other_failure(format!("failed to build client config: {e}")))
+        builder.build().map_err(|e| {
+            if client_certificate {
+                warn!(
+                    "Failed to set up TLS, with a client certificate configured, so no \
+                     connection can be made: {}",
+                    user_data(&e)
+                );
+            }
+            error::Error::other_failure(format!("failed to build client config: {e}"))
+        })
     }
 }
 
@@ -904,5 +917,24 @@ mod tests {
         let mut opts = TlsOptions::new();
         opts.ca_certificates = Some(Vec::new());
         assert!(opts.try_into_tls_config(&test_auth()).is_err());
+    }
+
+    #[cfg(all(feature = "rustls-tls-no-roots", not(feature = "native-tls")))]
+    #[test]
+    fn client_certificate_setup_failure_does_not_leak_the_key() {
+        use crate::authenticator::CertificateAuthenticator;
+        use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let key_bytes = b"NOT-A-PRIVATE-KEY-S3CR3T".to_vec();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_bytes));
+        let auth: Authenticator = CertificateAuthenticator::new(vec![], key).into();
+
+        let error = TlsOptions::new()
+            .danger_accept_invalid_certs(true)
+            .try_into_tls_config(&auth)
+            .expect_err("the key cannot be loaded");
+        let rendered = format!("{error} {error:?}");
+        assert!(rendered.contains("client auth cert"), "{rendered}");
+        assert!(!rendered.contains("S3CR3T"), "{rendered}");
     }
 }

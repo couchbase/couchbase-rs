@@ -21,6 +21,7 @@ use crate::httpx::error::{Error, Result as HttpxResult};
 use crate::httpx::request::{Auth, OboPasswordOrDomain, Request};
 use crate::httpx::response::Response;
 use crate::log_redaction::user_data;
+use crate::logging::http::report_request_error;
 use crate::tls_config::TlsConfig;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -30,7 +31,7 @@ use http::header::{CONTENT_TYPE, USER_AGENT};
 use reqwest::redirect::Policy;
 use std::error::Error as StdError;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{debug, trace};
 use uuid::Uuid;
 
@@ -213,6 +214,8 @@ impl Client for ReqwestClient {
             user_data(&id)
         );
 
+        let service = req.service;
+        let started = Instant::now();
         let mut builder = inner.request(req.method, req.uri);
 
         if let Some(body) = req.body {
@@ -260,7 +263,7 @@ impl Client for ReqwestClient {
                     user_data(&id),
                     response.status()
                 );
-                Response::from(response)
+                Response::new(response, service)
             }),
             Err(err) => {
                 match err.source() {
@@ -278,6 +281,8 @@ impl Client for ReqwestClient {
                         user_data(&err)
                     ),
                 }
+
+                report_request_error(service.as_ref(), None, Some(started.elapsed()), &err);
 
                 if err.is_connect() {
                     Err(Error::new_connect_error(err.to_string()))

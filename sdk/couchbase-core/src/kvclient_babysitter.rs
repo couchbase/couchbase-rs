@@ -25,6 +25,11 @@ use crate::kvclient::{
 };
 use crate::kvclient_ops::{KvClientOps, ReconfigureAuthenticatorRequest};
 use crate::log_redaction::{not_sensitive, user_data};
+use crate::logging::credential_identity::CredentialIdentity;
+use crate::logging::kv::{
+    ConnectFailed, Connected, ConnectionLogContext, KvEndpoint, NextStep, OpenReason,
+};
+use crate::logging::outcome::CloseReason;
 use crate::memdx::dispatcher::OrphanResponseHandler;
 use crate::memdx::op_auth_saslauto::Credentials;
 use crate::memdx::op_bootstrap::BootstrapOptions;
@@ -42,7 +47,7 @@ use std::error::Error as stdError;
 use std::future::Future;
 use std::mem::take;
 use std::ops::{Add, Sub};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::select;
@@ -50,7 +55,7 @@ use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{mpsc, oneshot, watch, MutexGuard};
 use tokio::time::{sleep, Instant};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 #[derive(Clone, Debug)]
@@ -72,7 +77,7 @@ pub(crate) trait KvClientBabysitter {
     fn update_auth(&self, authenticator: Authenticator) -> impl Future<Output = ()> + Send;
     fn update_target(&self, target: KvTarget) -> impl Future<Output = ()> + Send;
     // async fn update_selected_bucket(&self, bucket_name: String);
-    fn close(&self) -> impl Future<Output = error::Result<()>> + Send;
+    fn close(&self, reason: CloseReason) -> impl Future<Output = error::Result<()>> + Send;
 }
 
 #[derive(Clone)]
@@ -100,6 +105,8 @@ pub(crate) struct KvClientBabysitterOptions<K: KvClient> {
     pub auth: Authenticator,
     pub selected_bucket: Option<String>,
     pub tracing: Arc<TracingComponent>,
+    pub open_reason: OpenReason,
+    pub sdk_shutdown: CancellationToken,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +122,8 @@ struct StdKvClientBabysitterState<K: KvClient> {
     client: Option<Arc<K>>,
     current_state: ConnectionState,
     is_building: bool,
+    open_reason: OpenReason,
+    close_reason: Option<CloseReason>,
 }
 
 struct StdKvClientBabysitterClientState<K: KvClient> {
@@ -128,6 +137,7 @@ struct StaticKvClientOptions {
     pub disable_decompression: bool,
     pub unsolicited_packet_tx: Option<UnsolicitedPacketSender>,
     pub orphan_handler: Option<OrphanResponseHandler>,
+    pub sdk_shutdown: CancellationToken,
 }
 
 struct ClientThreadOptions<K: KvClient> {
@@ -227,10 +237,10 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
     fn begin_client_build(client_opts: Arc<ClientThreadOptions<K>>) {
         let state = client_opts.slow_state.clone();
 
-        let desired_config = {
+        let (desired_config, open_reason) = {
             let guard = state.lock().unwrap();
 
-            guard.desired_config.clone()
+            (guard.desired_config.clone(), guard.open_reason)
         };
 
         let opts = KvClientOptions {
@@ -250,10 +260,16 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
             on_close_tx: None,
             disable_decompression: client_opts.static_kv_client_options.disable_decompression,
             tracing: client_opts.tracing.clone(),
-            id: String::new(),
+            log_context: ConnectionLogContext {
+                node_departed: Some(client_opts.shutdown_token.clone()),
+                reconnects: !client_opts.on_demand_connect,
+                sdk_shutdown: Some(client_opts.static_kv_client_options.sdk_shutdown.clone()),
+                abandoned: Default::default(),
+            },
         };
 
         tokio::spawn(async move {
+            let mut attempt: u32 = 0;
             loop {
                 let connect_err = {
                     let mut guard = state.lock().unwrap();
@@ -275,11 +291,11 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
                     return;
                 };
 
-                let client_id = Uuid::new_v4().to_string();
-                info!(
-                    "Client babysitter {} creating kvclient {}",
+                attempt += 1;
+                debug!(
+                    "Client babysitter {} creating kvclient, attempt {}",
                     not_sensitive(&client_opts.id),
-                    &client_id
+                    not_sensitive(&attempt)
                 );
                 let (on_close_tx, mut on_close_rx) = mpsc::channel(1);
 
@@ -292,10 +308,20 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
                     opts.address = guard.desired_config.target.clone();
                     opts.selected_bucket = guard.desired_config.selected_bucket.clone();
                     opts.on_close_tx = Some(on_close_tx);
-                    opts.id = client_id.clone();
+                    opts.log_context.abandoned = Default::default();
 
                     opts
                 };
+                let abandoned = opts.log_context.abandoned.clone();
+                let target = opts.address.address.clone();
+                let tls = opts.address.tls_config.is_some();
+                let bucket = opts.selected_bucket.clone();
+                let endpoint = KvEndpoint {
+                    remote: &target,
+                    tls,
+                    bucket: bucket.as_deref(),
+                };
+                let attempt_start = Instant::now();
 
                 match Self::create_client_with_shutdown(
                     &client_opts.id,
@@ -306,24 +332,55 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
                 {
                     Ok(client) => {
                         let client = Arc::new(client);
-                        debug!(
-                            "Client babysitter {} changing client {} connection state to Connected",
-                            not_sensitive(&client_opts.id),
-                            not_sensitive(&client.id())
-                        );
-
-                        {
+                        let client_id = client.id().to_string();
+                        // Checked under the lock `close` takes, so a client that connected while
+                        // closing is closed with its reason rather than parked until dropped.
+                        let closing = {
                             let mut guard = state.lock().unwrap();
                             guard.is_building = false;
-                            guard.current_state = ConnectionState::Connected;
-                            guard.client = Some(client.clone());
+                            let closing = guard.close_reason.clone().or_else(|| {
+                                client_opts
+                                    .shutdown_token
+                                    .is_cancelled()
+                                    .then_some(CloseReason::Shutdown)
+                            });
+                            if closing.is_none() {
+                                // Before `close` can see the client, so this precedes its line.
+                                Connected {
+                                    endpoint,
+                                    local: client.local_addr(),
+                                    connection_id: client.connection_id(),
+                                    attempt,
+                                    info: client.connect_info(),
+                                    reason: Some(open_reason),
+                                }
+                                .log();
+                                debug!(
+                                    "Client babysitter {} changing client {} connection state to Connected",
+                                    not_sensitive(&client_opts.id),
+                                    not_sensitive(&client.connection_id())
+                                );
+                                guard.current_state = ConnectionState::Connected;
+                                guard.client = Some(client.clone());
+                                client_opts.fast_client.store(Arc::new(
+                                    StdKvClientBabysitterClientState {
+                                        client: Some(client.clone()),
+                                    },
+                                ));
+                            }
+                            closing
+                        };
+                        if let Some(reason) = closing {
+                            abandoned.store(true, Ordering::SeqCst);
+                            if let Err(e) = client.close(reason).await {
+                                debug!(
+                                    "Client babysitter {} failed to close client connected during shutdown: {}",
+                                    not_sensitive(&client_opts.id),
+                                    user_data(&e)
+                                );
+                            }
+                            return;
                         }
-
-                        client_opts
-                            .fast_client
-                            .store(Arc::new(StdKvClientBabysitterClientState {
-                                client: Some(client.clone()),
-                            }));
 
                         match client_opts
                             .on_client_connected_tx
@@ -361,12 +418,23 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
                                     );
                                     return;
                                 }
-                                _ = on_close_rx.recv() => {
-                                    debug!(
-                                        "Client babysitter {} detected client {} closed",
-                                        not_sensitive(&on_close_opts.id),
-                                        &client_id
-                                    );
+                                closed = on_close_rx.recv() => {
+                                    match closed {
+                                        Some(closed) => debug!(
+                                            "Client babysitter {} detected client {} closed after {:?} with {} in flight ({}): {}",
+                                            not_sensitive(&on_close_opts.id),
+                                            not_sensitive(&client_id),
+                                            not_sensitive(&closed.uptime),
+                                            closed.in_flight,
+                                            not_sensitive(&if closed.reason.is_unexpected() { "unexpected" } else { "closed" }),
+                                            user_data(&closed.reason)
+                                        ),
+                                        None => debug!(
+                                            "Client babysitter {} detected client {} closed",
+                                            not_sensitive(&on_close_opts.id),
+                                            not_sensitive(&client_id)
+                                        ),
+                                    }
                                 }
                             };
 
@@ -382,6 +450,7 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
                                 }
 
                                 guard.client = None;
+                                guard.open_reason = OpenReason::Reconnect;
                                 on_close_opts.fast_client.store(Arc::new(
                                     StdKvClientBabysitterClientState { client: None },
                                 ));
@@ -415,19 +484,19 @@ impl<K: KvClient + 'static> StdKvClientBabysitter<K> {
                             return;
                         }
 
-                        match e.source() {
-                            Some(source) => info!(
-                                "Client babysitter {} error creating new client {} - {}",
-                                not_sensitive(&client_opts.id),
-                                user_data(&e),
-                                user_data(source)
-                            ),
-                            None => info!(
-                                "Client babysitter {} error creating new client {}",
-                                not_sensitive(&client_opts.id),
-                                user_data(&e)
-                            ),
-                        }
+                        // A failure racing a close: only a node removal is still reported. An
+                        // attempt abandoned for any other close is neither connected nor failed.
+                        let closing = state.lock().unwrap().close_reason.clone();
+                        let next = match closing {
+                            Some(CloseReason::NodeRemoved { .. }) => NextStep::NodeLeftTopology,
+                            Some(_) => return,
+                            None if client_opts.shutdown_token.is_cancelled() => return,
+                            None => NextStep::RetryIn(client_opts.connect_throttle_period),
+                        };
+                        ConnectFailed::from_error(endpoint, attempt, &e, attempt_start.elapsed())
+                            .with_reason(open_reason)
+                            .with_next(next)
+                            .log();
 
                         let mut guard = state.lock().unwrap();
 
@@ -499,6 +568,7 @@ impl<K: KvClient + KvClientOps + 'static> KvClientBabysitter for StdKvClientBaby
                 unsolicited_packet_tx: opts.unsolicited_packet_tx,
                 orphan_handler: opts.orphan_handler,
                 disable_decompression: opts.disable_decompression,
+                sdk_shutdown: opts.sdk_shutdown,
             },
             fast_client: Arc::new(ArcSwap::from_pointee(StdKvClientBabysitterClientState {
                 client: None,
@@ -514,6 +584,8 @@ impl<K: KvClient + KvClientOps + 'static> KvClientBabysitter for StdKvClientBaby
                 client: None,
                 current_state: ConnectionState::Disconnected,
                 is_building: false,
+                open_reason: opts.open_reason,
+                close_reason: None,
             })),
             shutdown_token: CancellationToken::new(),
             tracing: opts.tracing.clone(),
@@ -673,24 +745,7 @@ impl<K: KvClient + KvClientOps + 'static> KvClientBabysitter for StdKvClientBaby
                 )
                 .await
                 {
-                    if let Err(e) = client
-                        .reconfigure_authenticator(ReconfigureAuthenticatorRequest {
-                            credentials: Credentials::JwtToken(jwt.token),
-                        })
-                        .await
-                    {
-                        warn!(
-                            "Error during reauth in babysitter {}: {}",
-                            not_sensitive(&client.id()),
-                            user_data(&e)
-                        );
-                        if let Err(e) = client.close().await {
-                            warn!(
-                                "Error during close after failed reauth in babysitter {}",
-                                user_data(&e)
-                            );
-                        }
-                    }
+                    reauthenticate(client.as_ref(), jwt.token).await;
                 }
             });
         }
@@ -701,12 +756,14 @@ impl<K: KvClient + KvClientOps + 'static> KvClientBabysitter for StdKvClientBaby
         guard.desired_config.target = target;
     }
 
-    async fn close(&self) -> error::Result<()> {
-        info!("Closing babysitter {}", not_sensitive(&self.id));
-        self.shutdown_token.cancel();
+    async fn close(&self, reason: CloseReason) -> error::Result<()> {
+        debug!("Closing babysitter {}", not_sensitive(&self.id));
 
         let client = {
             let mut guard = self.slow_state.lock().unwrap();
+            guard.close_reason.get_or_insert_with(|| reason.clone());
+            // Cancelled under the lock, so a client build finishing now sees the reason.
+            self.shutdown_token.cancel();
 
             self.fast_client
                 .store(Arc::new(StdKvClientBabysitterClientState { client: None }));
@@ -715,7 +772,7 @@ impl<K: KvClient + KvClientOps + 'static> KvClientBabysitter for StdKvClientBaby
         };
 
         if let Some(client) = client {
-            client.close().await?;
+            client.close(reason).await?;
         }
 
         self.state_change_handler.send((self.id.clone(), None));
@@ -724,9 +781,127 @@ impl<K: KvClient + KvClientOps + 'static> KvClientBabysitter for StdKvClientBaby
     }
 }
 
+pub(crate) async fn reauthenticate<K: KvClient + KvClientOps>(client: &K, token: String) {
+    let identity = CredentialIdentity::jwt(&token);
+    match client
+        .reconfigure_authenticator(ReconfigureAuthenticatorRequest {
+            credentials: Credentials::JwtToken(token),
+        })
+        .await
+    {
+        Ok(()) => debug!(
+            "Reauthenticated KV connection {}",
+            not_sensitive(&client.connection_id())
+        ),
+        Err(e) => {
+            if let Err(e) = client.close(kvclient::reauth_failed(identity, e)).await {
+                warn!(
+                    "Error during close after failed reauth in babysitter {}",
+                    user_data(&e)
+                );
+            }
+        }
+    }
+}
+
 impl<K: KvClient> Drop for StdKvClientBabysitter<K> {
     fn drop(&mut self) {
         self.shutdown_token.cancel();
-        info!("Dropping StdKvClientBabysitter {}", not_sensitive(&self.id));
+        debug!("Dropping StdKvClientBabysitter {}", not_sensitive(&self.id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::address::Address;
+    use crate::kvclient::StdKvClient;
+    use crate::memdx::client::Client;
+    use crate::test_support::capture_logs;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    /// Connects once, with the babysitter already closing for `close_reason`.
+    fn connect_while_closing(close_reason: Option<CloseReason>) -> Vec<String> {
+        let ((), lines) = capture_logs(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let address = Address {
+                        host: "127.0.0.1".to_string(),
+                        port: listener.local_addr().unwrap().port(),
+                    };
+                    let (state_change_handler, _state_changes) = mpsc::unbounded_channel();
+                    let babysitter = StdKvClientBabysitter::<StdKvClient<Client>>::new(
+                        KvClientBabysitterOptions {
+                            id: "test".to_string(),
+                            on_demand_connect: true,
+                            connect_throttle_period: Duration::from_millis(10),
+                            disable_decompression: false,
+                            bootstrap_opts: KvClientBootstrapOptions {
+                                user_agent: String::new(),
+                                instance_id: crate::client_ids::InstanceId::new_random(),
+                                disable_error_map: true,
+                                disable_mutation_tokens: true,
+                                disable_server_durations: true,
+                                on_err_map_fetched: None,
+                                tcp_keep_alive_time: Duration::from_secs(60),
+                                auth_mechanisms: vec![],
+                                connect_timeout: Duration::from_secs(5),
+                            },
+                            endpoint_id: "test".to_string(),
+                            state_change_handler,
+                            unsolicited_packet_tx: None,
+                            orphan_handler: None,
+                            target: KvTarget {
+                                address: address.clone(),
+                                canonical_address: address,
+                                tls_config: None,
+                            },
+                            auth: Authenticator::CertificateAuthenticator(
+                                crate::authenticator::CertificateAuthenticator {},
+                            ),
+                            selected_bucket: None,
+                            tracing: Default::default(),
+                            open_reason: OpenReason::Bootstrap,
+                            sdk_shutdown: CancellationToken::new(),
+                        },
+                    );
+                    let closing = close_reason.is_some();
+                    babysitter.slow_state.lock().unwrap().close_reason = close_reason;
+
+                    if !closing {
+                        babysitter.get_client().await.unwrap();
+                        babysitter.close(CloseReason::Shutdown).await.unwrap();
+                    }
+                    let (mut socket, _) = select! {
+                        accepted = listener.accept() => accepted.unwrap(),
+                        _ = babysitter.get_client(), if closing => panic!("got a client"),
+                    };
+                    let mut buf = [0u8; 1];
+                    assert_eq!(socket.read(&mut buf).await.unwrap(), 0);
+                    // Ends the client's read loop, then lets its close watcher log.
+                    drop(socket);
+                    sleep(Duration::from_millis(100)).await;
+                });
+        });
+        lines
+            .into_iter()
+            .filter(|l| l.contains("onnected to KV") || l.contains("KV connection to"))
+            .collect()
+    }
+
+    #[test]
+    fn a_connection_made_while_closing_is_neither_connected_nor_closed() {
+        let lines = connect_while_closing(None);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].contains("Connected to KV"), "{lines:#?}");
+        assert!(lines[1].contains("Closed KV connection"), "{lines:#?}");
+
+        let lines = connect_while_closing(Some(CloseReason::Shutdown));
+        assert!(lines.is_empty(), "{lines:#?}");
     }
 }
