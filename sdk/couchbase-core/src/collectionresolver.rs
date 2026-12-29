@@ -18,6 +18,7 @@
 
 use crate::error::{Error, Result};
 use crate::memdx::error::ServerErrorKind;
+use crate::stats::{wait_timed, Phase, RequestTimings};
 use std::future::Future;
 use std::sync::Arc;
 
@@ -39,6 +40,7 @@ pub(crate) async fn orchestrate_memd_collection_id<Cr, Resp, Fut>(
     resolver: Arc<Cr>,
     scope_name: &str,
     collection_name: &str,
+    timings: Option<&RequestTimings>,
     mut operation: impl Fn(u32) -> Fut,
 ) -> Result<Resp>
 where
@@ -52,9 +54,12 @@ where
         return operation(0).await;
     }
 
-    let (collection_id, _manifest_rev) = match resolver
-        .resolve_collection_id(scope_name, collection_name)
-        .await
+    let (collection_id, _manifest_rev) = match wait_timed(
+        timings,
+        Phase::Conn,
+        resolver.resolve_collection_id(scope_name, collection_name),
+    )
+    .await
     {
         Ok(r) => r,
         Err(e) => {

@@ -47,9 +47,10 @@ use crate::queryx::query_options::{EnsureIndexPollOptions, NaturalLanguageOption
 use crate::queryx::query_result::MetaData;
 use crate::results::pingreport::{EndpointPingReport, PingState};
 use crate::results::query::QueryResultStream;
-use crate::retry::{orchestrate_retries, RetryManager, RetryRequest, RetryStrategy};
+use crate::retry::{orchestrate_retries, RetryManager, RetryReason, RetryRequest, RetryStrategy};
 use crate::retrybesteffort::ExponentialBackoffCalculator;
 use crate::service_type::ServiceType;
+use crate::stats::request_scope;
 use crate::tracingcomponent::TracingComponent;
 use crate::{error, httpx};
 use futures::future::join_all;
@@ -529,7 +530,15 @@ impl<C: Client + 'static> QueryComponent<C> {
                             },
                             cache: self.prepared_cache.clone(),
                         }
-                        .prepared_query(&copts)
+                        .prepared_query(&copts, |e| {
+                            // Preparing again is a retry, with a new attempt in flight.
+                            if e.is_prepared_statement_failure() {
+                                self.retry_manager
+                                    .stats()
+                                    .record_retry(RetryReason::QueryPreparedStatementFailure);
+                            }
+                            request_scope::next_attempt();
+                        })
                         .await)
                         {
                             Ok(r) => r,
@@ -1085,7 +1094,10 @@ mod chat_tests {
             ..Default::default()
         });
         let component = QueryComponent::new(
-            Arc::new(RetryManager::new(Arc::new(ErrMapComponent::new()))),
+            Arc::new(RetryManager::new(
+                Arc::new(ErrMapComponent::new()),
+                Default::default(),
+            )),
             client.clone(),
             Arc::new(TracingComponent::new(TracingComponentConfig::default())),
             config,
@@ -1534,5 +1546,41 @@ mod chat_tests {
         let body = last_body(&client);
         assert_eq!("PAUSE CHAT", body["statement"]);
         assert_model_sent(body);
+    }
+
+    #[tokio::test]
+    async fn stale_prepared_statement_counted_as_retry() {
+        let (component, client) = component(
+            &["a"],
+            vec![
+                success(json!({"prepared": "p1"})),
+                errors(&[(4040, false)]),
+                success(json!({"prepared": "p2"})),
+            ],
+        );
+        component.retry_manager.stats().set_enabled(true);
+        let opts = || {
+            crate::options::query::QueryOptions::new()
+                .statement("SELECT 1".to_string())
+                .retry_strategy(Arc::new(FailFastRetryStrategy::default()))
+        };
+
+        // The second run's cached statement is gone on the server, so it's prepared again.
+        component.prepared_query(opts()).await.unwrap();
+        component.prepared_query(opts()).await.unwrap();
+
+        let bodies: Vec<_> = client
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, b)| b.clone())
+            .collect();
+        assert_eq!("PREPARE SELECT 1", bodies[2]["statement"], "{bodies:?}");
+        let snap = component.retry_manager.stats().rotate();
+        assert_eq!(
+            snap.net.retries,
+            vec![(RetryReason::QueryPreparedStatementFailure, 1)]
+        );
     }
 }

@@ -122,6 +122,13 @@ pub struct RequestPacket<'a> {
     pub(crate) opaque: Option<u32>,
 }
 
+impl RequestPacket<'_> {
+    pub(crate) fn encoded_len(&self) -> u64 {
+        let len = |b: Option<&[u8]>| b.map_or(0, <[u8]>::len) as u64;
+        24 + len(self.framing_extras) + len(self.extras) + len(self.key) + len(self.value)
+    }
+}
+
 impl std::fmt::Debug for RequestPacket<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RequestPacket")

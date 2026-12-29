@@ -26,6 +26,7 @@ use crate::logging::outcome::{
 };
 use crate::memdx;
 use crate::memdx::error::ServerError;
+use crate::stats::{ConnectionEvent, StatsCollector, StatsService};
 use std::fmt::{self, Display, Formatter};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicBool;
@@ -210,6 +211,11 @@ impl Connected<'_> {
     pub(crate) fn log(&self) {
         info!("{}", not_sensitive(self));
     }
+
+    pub(crate) fn log_and_count(&self, stats: &StatsCollector) {
+        stats.record_connection_event(StatsService::Kv, ConnectionEvent::Connected);
+        self.log();
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -295,6 +301,14 @@ impl<'a> ConnectFailed<'a> {
 
     pub(crate) fn log(&self) {
         log_at(self.level(), self);
+    }
+
+    pub(crate) fn log_and_count(&self, stats: &StatsCollector) {
+        stats.record_connection_event(
+            StatsService::Kv,
+            ConnectionEvent::ConnectFailed(self.category),
+        );
+        self.log();
     }
 
     fn write_detail(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -431,6 +445,16 @@ impl Disconnected<'_> {
 
     pub(crate) fn log(&self) {
         log_at(self.level(), self);
+    }
+
+    pub(crate) fn log_and_count(&self, stats: &StatsCollector) {
+        let event = if self.reason.is_unexpected() {
+            ConnectionEvent::UnexpectedDisconnect
+        } else {
+            ConnectionEvent::Closed
+        };
+        stats.record_connection_event(StatsService::Kv, event);
+        self.log();
     }
 }
 

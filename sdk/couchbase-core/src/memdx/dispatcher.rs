@@ -24,6 +24,7 @@ use crate::memdx::error::{Error, Result};
 use crate::memdx::packet::{RequestPacket, ResponsePacket};
 use crate::memdx::pendingop::ClientPendingOp;
 use crate::orphan_reporter::OrphanContext;
+use crate::stats::StatsCollector;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use tokio::sync::oneshot;
@@ -52,6 +53,7 @@ pub struct DispatcherOptions {
     pub on_read_close_tx: OnReadLoopCloseHandler,
     pub disable_decompression: bool,
     pub id: String,
+    pub stats: Arc<StatsCollector>,
 }
 
 #[async_trait]

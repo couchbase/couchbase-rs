@@ -22,8 +22,10 @@ use crate::authenticator::Authenticator;
 use crate::client_ids::InstanceId;
 use crate::log_redaction::{metadata, system_data};
 use crate::memdx::dispatcher::OrphanResponseHandler;
+use crate::stats::StatsCollector;
 use crate::tls_config::TlsConfig;
 use std::fmt::{Debug, Display};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -52,6 +54,8 @@ pub struct AgentOptions {
     pub log_redaction: bool,
     /// Identifies this SDK instance in the KV HELLO connection ID.
     pub instance_id: InstanceId,
+    /// The periodic stats collector, one per SDK instance. Defaults to disabled.
+    pub stats: Arc<StatsCollector>,
     pub(crate) sdk_shutdown: Option<CancellationToken>,
 }
 
@@ -70,6 +74,7 @@ impl Debug for AgentOptions {
             .field("tcp_keep_alive_time", &self.tcp_keep_alive_time)
             .field("log_redaction", &self.log_redaction)
             .field("instance_id", &self.instance_id)
+            .field("stats", &self.stats)
             .finish()
     }
 }
@@ -91,6 +96,7 @@ impl AgentOptions {
             orphan_response_handler: None,
             log_redaction: false,
             instance_id: InstanceId::new_random(),
+            stats: Arc::new(StatsCollector::new(false)),
             sdk_shutdown: None,
         }
     }
@@ -165,6 +171,11 @@ impl AgentOptions {
         orphan_response_handler: OrphanResponseHandler,
     ) -> Self {
         self.orphan_response_handler = Some(orphan_response_handler);
+        self
+    }
+
+    pub fn stats(mut self, stats: Arc<StatsCollector>) -> Self {
+        self.stats = stats;
         self
     }
 }
