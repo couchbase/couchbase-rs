@@ -34,6 +34,7 @@ sha1 = "0.10.6"
 sha2 = "0.10.9"
 snap = "1.1"
 socket2 = "0.6.3"
+sysinfo = { version = "0.38.2", default-features = false, features = ["system"] }
 tracing = { version = "0.1.44", features = ["log"] }
 url = "2.5"
 urlencoding = "2.1"
@@ -60,6 +61,8 @@ env_logger = "0.11.9"
 envconfig = "0.11.1"
 log = "0.4.29"
 serial_test = "3.4"
+# Paused time for the periodic stats reporter tests.
+tokio = { version = "1.50", features = ["full", "test-util"] }
 tracing-subscriber = "0.3.22"
 
 couchbase-connstr = { path = "../couchbase-connstr", version = "1.1.0" }

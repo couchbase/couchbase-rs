@@ -18,10 +18,17 @@
 
 mod histogram;
 pub mod phases;
+mod report;
+mod reporter;
 pub(crate) mod request_scope;
 mod snapshot;
+mod sys;
 
 pub use phases::{time_phase, wait_timed, Phase, PhaseMaxes, RequestTimings};
+pub use report::{BreakdownThresholds, PeriodicStatsReport};
+pub use reporter::{
+    PeriodicStatsCallback, PeriodicStatsConfig, PeriodicStatsHandle, PeriodicStatsMode, LOG_TARGET,
+};
 use snapshot::merge_counts;
 pub use snapshot::{
     ConnectionSnapshot, LatencySnapshot, MaxAt, NetSnapshot, ServiceSnapshot, WindowSnapshot,

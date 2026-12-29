@@ -17,12 +17,13 @@
  */
 
 use crate::authenticator::Authenticator;
-use crate::options::cluster_options::TlsOptions;
+use crate::options::cluster_options::{periodic_stats_mode_name, TlsOptions};
 use crate::retry::RetryStrategy;
 use couchbase_core::log_redaction::system_data;
 use couchbase_core::options::agent::CompressionMode;
 use couchbase_core::options::ondemand_agentmanager::OnDemandAgentManagerOptions;
 use couchbase_core::options::orphan_reporter::OrphanReporterConfig;
+use couchbase_core::stats::PeriodicStatsConfig;
 use serde_json::json;
 use std::time::Duration;
 
@@ -82,6 +83,7 @@ pub(crate) enum DnsSnapshot {
 }
 
 /// Renders redaction tags, so call it once redaction is set.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn effective_config(
     core_opts: &OnDemandAgentManagerOptions,
     tls: Option<&TlsSnapshot>,
@@ -90,8 +92,10 @@ pub(crate) fn effective_config(
     dns: Option<&DnsSnapshot>,
     retry_strategy: &dyn RetryStrategy,
     max_allowed_instances: usize,
+    periodic_stats: &PeriodicStatsConfig,
 ) -> String {
     let kv = &core_opts.kv_config;
+    let thresholds = &periodic_stats.thresholds;
     let compression = &core_opts.compression_config;
     let (compression_enabled, min_size, min_ratio) = match &compression.mode {
         CompressionMode::Enabled {
@@ -173,6 +177,19 @@ pub(crate) fn effective_config(
         "retry_strategy": type_name_from_debug(retry_strategy),
         "log_redaction": core_opts.log_redaction,
         "max_allowed_instances": max_allowed_instances,
+        "periodic_stats": {
+            "mode": periodic_stats_mode_name(periodic_stats.mode),
+            "interval_ms": ms(periodic_stats.interval),
+            "sub_windows": periodic_stats.sub_windows,
+            "sample_every": periodic_stats.sample_every,
+            "breakdown_on_request_errors": thresholds.request_errors,
+            "breakdown_on_request_cancellations": thresholds.request_cancellations,
+            "breakdown_on_unexpected_disconnects": thresholds.unexpected_disconnects,
+            "breakdown_on_avg_process_cpu_percent": thresholds.avg_process_cpu_percent,
+            // Fractional, so a sub-millisecond threshold doesn't read as 0 (off).
+            "breakdown_on_sdk_delay_ms": thresholds.sdk_delay.as_secs_f64() * 1000.0,
+            "callback": periodic_stats.callback.is_some(),
+        },
     })
     .to_string()
 }
