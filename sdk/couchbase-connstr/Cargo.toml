@@ -15,7 +15,7 @@ authors = [
 
 [dependencies]
 form_urlencoded = "1.2"
-hickory-resolver = { version = "0.26.1", features = ["tokio", "system-config"], default-features = false, optional = true }
+hickory-resolver = { version = "0.26.3", features = ["tokio", "system-config"], default-features = false, optional = true }
 regex = "1.12"
 url = "2.5"
 
