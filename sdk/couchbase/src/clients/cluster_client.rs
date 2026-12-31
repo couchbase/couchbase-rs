@@ -35,12 +35,19 @@ use crate::clients::search_client::{CouchbaseSearchClient, SearchClient, SearchC
 use crate::clients::user_mgmt_client::{
     CouchbaseUserMgmtClient, UserMgmtClient, UserMgmtClientBackend,
 };
+use crate::dns_srv_log::log_srv_resolution;
+use crate::effective_config::{effective_config, DnsSnapshot, TlsSnapshot};
 use crate::error;
+use crate::open_clusters::{
+    register_open_cluster, warn_if_over_limit, OpenClusterGuard, DEFAULT_MAX_ALLOWED_INSTANCES,
+};
 use crate::options::cluster_options::{ClusterOptions, TlsOptions};
 use crate::retry::RetryStrategy;
-use couchbase_connstr::{parse, resolve, Address, SrvRecord};
+use crate::risky_config::{warn_risky_config, SecuritySettings};
+use crate::startup::{log_startup, loggable_connection_string, Platform, SdkStartup};
+use couchbase_connstr::{parse, resolve_detailed, Address};
 use couchbase_core::address;
-use couchbase_core::log_redaction::system_data;
+use couchbase_core::client_ids::InstanceId;
 use couchbase_core::ondemand_agentmanager::OnDemandAgentManager;
 use couchbase_core::options::agent::{CompressionConfig, ReconfigureAgentOptions, SeedConfig};
 use couchbase_core::options::ondemand_agentmanager::OnDemandAgentManagerOptions;
@@ -50,11 +57,14 @@ use couchbase_core::retrybesteffort::BestEffortRetryStrategy;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::debug;
 
 use crate::authenticator::{log_credentials_updated, Authenticator};
 use crate::clients::tracing_client::{CouchbaseTracingClient, TracingClient, TracingClientBackend};
-use std::mem::take;
+
+struct ConnStrAsGiven {
+    rendered: String,
+    hosts: Vec<String>,
+}
 
 pub(crate) struct ClusterClient {
     backend: ClusterClientBackend,
@@ -68,24 +78,34 @@ enum ClusterClientBackend {
 impl ClusterClient {
     pub async fn connect(
         conn_str: impl AsRef<str>,
-        mut opts: ClusterOptions,
+        opts: ClusterOptions,
     ) -> error::Result<ClusterClient> {
-        let conn_spec = parse(conn_str)?;
+        let conn_spec = parse(conn_str.as_ref())?;
+        let as_given = ConnStrAsGiven {
+            rendered: loggable_connection_string(conn_str.as_ref(), &conn_spec),
+            hosts: conn_spec
+                .hosts()
+                .iter()
+                .map(|h| h.host().to_string())
+                .collect(),
+        };
 
         // When the dns-srv feature is enabled, DnsOptions lives on ClusterOptions and must be
         // extracted here before conn_spec is consumed by resolve. The field and setter are both
         // gated behind dns-srv, so this block is compiled out when the feature is disabled.
         #[cfg(feature = "dns-srv")]
-        let resolved_conn_spec = {
-            let dns_options = take(&mut opts.dns_options).map(couchbase_connstr::DnsConfig::from);
-            resolve(conn_spec, dns_options).await?
+        let resolution = {
+            let dns_options = opts
+                .dns_options
+                .clone()
+                .map(couchbase_connstr::DnsConfig::from);
+            resolve_detailed(conn_spec, dns_options).await?
         };
         #[cfg(not(feature = "dns-srv"))]
-        let resolved_conn_spec = resolve(conn_spec).await?;
+        let resolution = resolve_detailed(conn_spec).await?;
 
-        if let Some(e) = &resolved_conn_spec.srv_lookup_error {
-            debug!("Srv lookup failed {}", system_data(e));
-        }
+        log_srv_resolution(&resolution.srv);
+        let resolved_conn_spec = resolution.spec;
 
         let backend = if let Some(host) = resolved_conn_spec.couchbase2_host {
             ClusterClientBackend::Couchbase2ClusterBackend(
@@ -96,10 +116,10 @@ impl ClusterClient {
                 CouchbaseClusterBackend::connect(
                     resolved_conn_spec.memd_hosts,
                     resolved_conn_spec.http_hosts,
-                    resolved_conn_spec.srv_record,
                     resolved_conn_spec.use_ssl,
                     opts,
                     resolved_conn_spec.options,
+                    as_given,
                 )
                 .await?,
             )
@@ -245,6 +265,7 @@ struct CouchbaseClusterBackend {
     // every handle derived from it fails with ClusterDropped, and any bucket
     // agent bootstrap still in flight stops and releases the agent manager.
     _drop_guard: ClusterDropGuard,
+    _open_cluster: OpenClusterGuard,
     drop_signal: ClusterDropSignal,
     agent_manager: Arc<OnDemandAgentManager>,
     default_retry_strategy: Arc<dyn RetryStrategy>,
@@ -254,18 +275,97 @@ struct CouchbaseClusterBackend {
     original_authenticator: Authenticator,
 }
 
+struct PreparedOptions {
+    core_opts: OnDemandAgentManagerOptions,
+    max_allowed_instances: usize,
+    effective_config: String,
+    tls: Option<TlsSnapshot>,
+    default_retry_strategy: Arc<dyn RetryStrategy>,
+    original_tls_options: Option<TlsOptions>,
+    original_authenticator: Authenticator,
+}
+
 impl CouchbaseClusterBackend {
     pub async fn connect(
         memd_hosts: Vec<Address>,
         http_hosts: Vec<Address>,
-        _srv_record: Option<SrvRecord>,
         use_ssl: bool,
         opts: ClusterOptions,
         extra_opts: HashMap<String, Vec<String>>,
+        conn_str: ConnStrAsGiven,
     ) -> error::Result<CouchbaseClusterBackend> {
+        let PreparedOptions {
+            core_opts,
+            max_allowed_instances,
+            effective_config,
+            tls,
+            default_retry_strategy,
+            original_tls_options,
+            original_authenticator,
+        } = Self::prepare_options(memd_hosts, http_hosts, use_ssl, opts, extra_opts)?;
+
+        let open_cluster = register_open_cluster();
+        log_startup(&SdkStartup {
+            platform: Platform::current(),
+            instance_id: core_opts.instance_id,
+            connection_string: &conn_str.rendered,
+            clusters_open: open_cluster.open_at_registration(),
+            effective_config: &effective_config,
+        });
+        warn_if_over_limit(open_cluster.open_at_registration(), max_allowed_instances);
+        warn_risky_config(&SecuritySettings {
+            tls: tls.as_ref(),
+            tls_scheme: use_ssl,
+            hosts: &conn_str.hosts,
+        });
+
+        let mgr = OnDemandAgentManager::new(core_opts).await?;
+
+        let (drop_guard, drop_signal) = cluster_drop_signal();
+        Ok(Self {
+            _drop_guard: drop_guard,
+            _open_cluster: open_cluster,
+            drop_signal,
+            agent_manager: Arc::new(mgr),
+            default_retry_strategy,
+            use_tls: use_ssl,
+            original_tls_options,
+            original_authenticator,
+        })
+    }
+
+    fn prepare_options(
+        memd_hosts: Vec<Address>,
+        http_hosts: Vec<Address>,
+        use_ssl: bool,
+        opts: ClusterOptions,
+        extra_opts: HashMap<String, Vec<String>>,
+    ) -> error::Result<PreparedOptions> {
+        let max_allowed_instances = opts
+            .max_allowed_instances
+            .unwrap_or(DEFAULT_MAX_ALLOWED_INSTANCES);
         let default_retry_strategy = opts
             .default_retry_strategy
             .unwrap_or_else(|| Arc::new(BestEffortRetryStrategy::default()));
+
+        let instance_id = InstanceId::new_random();
+
+        let tls_snapshot = match &opts.tls_options {
+            Some(tls_options) => Some(TlsSnapshot::new(tls_options)),
+            None if use_ssl => Some(TlsSnapshot::new(&TlsOptions::new())),
+            None => None,
+        };
+
+        #[cfg(feature = "dns-srv")]
+        let dns_snapshot = Some(match &opts.dns_options {
+            Some(dns) => DnsSnapshot::Server {
+                nameserver: dns.namespace,
+                timeout: dns.timeout,
+            },
+            None => DnsSnapshot::System,
+        });
+        #[cfg(not(feature = "dns-srv"))]
+        let dns_snapshot = None;
 
         let tls_config = if let Some(tls_options) = opts.tls_options.clone() {
             let tls_config = tls_options.try_into_tls_config(&opts.authenticator)?;
@@ -311,12 +411,14 @@ impl CouchbaseClusterBackend {
             ));
         }
 
-        let orphan_handler = if opts.orphan_reporter_options.enabled.unwrap_or(true) {
-            let cfg: OrphanReporterConfig = opts.orphan_reporter_options.into();
-            Some(OrphanReporter::new(cfg).get_handle())
+        let orphan_reporter_config = if opts.orphan_reporter_options.enabled.unwrap_or(true) {
+            Some(OrphanReporterConfig::from(opts.orphan_reporter_options))
         } else {
             None
         };
+        let orphan_handler = orphan_reporter_config
+            .clone()
+            .map(|cfg| OrphanReporter::new(cfg).get_handle());
 
         let original_authenticator = opts.authenticator.clone();
         let mut core_opts =
@@ -332,20 +434,30 @@ impl CouchbaseClusterBackend {
                         .unwrap_or_else(|| Duration::from_secs(60)),
                 )
                 .orphan_reporter_handler(orphan_handler)
-                .log_redaction(opts.log_redaction.unwrap_or(false));
+                .log_redaction(opts.log_redaction.unwrap_or(false))
+                // Per Cluster, shared by its cluster agent and every bucket agent.
+                .instance_id(instance_id);
 
         Self::merge_options(&mut core_opts, extra_opts)?;
         validate_tcp_keep_alive_time(core_opts.tcp_keep_alive_time)?;
 
-        let mgr = OnDemandAgentManager::new(core_opts).await?;
+        let tls = tls_snapshot.filter(|_| core_opts.tls_config.is_some());
+        let effective_config = effective_config(
+            &core_opts,
+            tls.as_ref(),
+            &original_authenticator,
+            orphan_reporter_config.as_ref(),
+            dns_snapshot.as_ref(),
+            default_retry_strategy.as_ref(),
+            max_allowed_instances,
+        );
 
-        let (drop_guard, drop_signal) = cluster_drop_signal();
-        Ok(Self {
-            _drop_guard: drop_guard,
-            drop_signal,
-            agent_manager: Arc::new(mgr),
+        Ok(PreparedOptions {
+            core_opts,
+            max_allowed_instances,
+            effective_config,
+            tls,
             default_retry_strategy,
-            use_tls: use_ssl,
             original_tls_options: opts.tls_options,
             original_authenticator,
         })
@@ -574,6 +686,146 @@ fn validate_tcp_keep_alive_time(time: Option<Duration>) -> error::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authenticator::PasswordAuthenticator;
+    use serde_json::Value;
+
+    fn hosts() -> Vec<Address> {
+        vec![Address {
+            host: "localhost".to_string(),
+            port: 11210,
+        }]
+    }
+
+    fn options() -> ClusterOptions {
+        ClusterOptions::new(Authenticator::PasswordAuthenticator(
+            PasswordAuthenticator::new("app-user", "hunter2-secret"),
+        ))
+    }
+
+    fn prepare(use_ssl: bool, opts: ClusterOptions, extra: &[(&str, &str)]) -> PreparedOptions {
+        let extra = extra
+            .iter()
+            .map(|(k, v)| (k.to_string(), vec![v.to_string()]))
+            .collect();
+        CouchbaseClusterBackend::prepare_options(hosts(), vec![], use_ssl, opts, extra)
+            .expect("options are valid")
+    }
+
+    fn effective(use_ssl: bool, opts: ClusterOptions, extra: &[(&str, &str)]) -> (String, Value) {
+        let prepared = prepare(use_ssl, opts, extra);
+        let json = serde_json::from_str(&prepared.effective_config).expect("renders as JSON");
+        (prepared.effective_config, json)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_redaction)]
+    async fn defaults_are_resolved() {
+        let (rendered, json) = effective(true, options(), &[]);
+
+        assert_eq!(json["security"]["tls_enabled"], true);
+        assert_eq!(json["security"]["ca_certificates"], 0);
+        assert_eq!(json["security"]["danger_accept_invalid_certs"], false);
+        assert_eq!(json["security"]["authenticator"], "password");
+        assert_eq!(json["network"], "auto");
+        assert_eq!(json["kv"]["connect_timeout_ms"], 10000);
+        assert_eq!(json["kv"]["num_connections"], 1);
+        assert_eq!(json["http"]["idle_connection_timeout_ms"], 1000);
+        assert_eq!(json["poller"]["config_poll_interval_ms"], 2500);
+        assert_eq!(json["compression"]["enabled"], true);
+        assert_eq!(json["tcp_keep_alive_time_ms"], 60000);
+        assert_eq!(json["orphan_reporter"]["enabled"], true);
+        assert_eq!(json["orphan_reporter"]["reporter_interval_ms"], 10000);
+        assert_eq!(json["retry_strategy"], "BestEffortRetryStrategy");
+        assert_eq!(json["log_redaction"], false);
+        assert_eq!(json["max_allowed_instances"], 1);
+        #[cfg(feature = "dns-srv")]
+        assert_eq!(json["dns"]["resolver"], "system");
+
+        assert!(!rendered.contains(' '), "{rendered}");
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains("app-user"), "{rendered}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_redaction)]
+    async fn connection_string_overrides_are_included() {
+        let (_, json) = effective(
+            true,
+            options(),
+            &[
+                ("kv_connect_timeout", "2500"),
+                ("enable_tls", "false"),
+                ("num_kv_connections", "4"),
+                ("network", "external"),
+            ],
+        );
+
+        assert_eq!(json["security"]["tls_enabled"], false);
+        assert!(json["security"]["trust_source"].is_null());
+        assert_eq!(json["kv"]["connect_timeout_ms"], 2500);
+        assert_eq!(json["kv"]["num_connections"], 4);
+        assert_eq!(json["network"], "external");
+
+        let (_, json) = effective(false, options(), &[]);
+        assert_eq!(json["security"]["tls_enabled"], false);
+        assert!(json["security"]["trust_source"].is_null());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(log_redaction)]
+    async fn explicit_options_are_included() {
+        let mut opts = options();
+        opts.tls_options = Some(TlsOptions::new().danger_accept_invalid_certs(true));
+        opts.orphan_reporter_options.enabled = Some(false);
+        opts.kv_options.connect_timeout = Some(Duration::from_millis(1234));
+        opts.max_allowed_instances = Some(3);
+        let (_, json) = effective(true, opts, &[]);
+
+        assert_eq!(json["max_allowed_instances"], 3);
+        assert_eq!(json["security"]["danger_accept_invalid_certs"], true);
+        assert_eq!(json["orphan_reporter"]["enabled"], false);
+        assert_eq!(json["kv"]["connect_timeout_ms"], 1234);
+    }
+
+    fn risky_config_warnings(
+        use_ssl: bool,
+        opts: ClusterOptions,
+        extra: &[(&str, &str)],
+        host: &str,
+    ) -> Vec<String> {
+        let prepared = prepare(use_ssl, opts, extra);
+        let hosts = vec![host.to_string()];
+        let (_, lines) = crate::test_support::capture_logs(|| {
+            warn_risky_config(&SecuritySettings {
+                tls: prepared.tls.as_ref(),
+                tls_scheme: use_ssl,
+                hosts: &hosts,
+            })
+        });
+        lines
+    }
+
+    #[tokio::test]
+    async fn enable_tls_false_is_seen_by_the_capella_check() {
+        let capella = "cb.abc123.cloud.couchbase.com";
+        assert!(risky_config_warnings(true, options(), &[], capella).is_empty());
+
+        let lines = risky_config_warnings(true, options(), &[("enable_tls", "false")], capella);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("TLS is not enabled"), "{}", lines[0]);
+        assert!(lines[0].contains("enable_tls=false"), "{}", lines[0]);
+    }
+
+    #[tokio::test]
+    async fn enable_tls_false_silences_the_certificate_warning() {
+        let mut opts = options();
+        opts.tls_options = Some(TlsOptions::new().danger_accept_invalid_certs(true));
+        let lines = risky_config_warnings(true, opts.clone(), &[], "cb.example.com");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+
+        let lines = risky_config_warnings(true, opts, &[("enable_tls", "false")], "cb.example.com");
+        assert!(lines.is_empty(), "{lines:?}");
+    }
 
     #[test]
     fn a_tcp_keep_alive_time_under_a_second_is_rejected() {
