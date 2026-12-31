@@ -69,7 +69,7 @@ pub struct GroupJson {
     pub ldap_group_reference: Option<String>,
 }
 
-#[derive(Deserialize, Debug, Clone, PartialOrd, PartialEq)]
+#[derive(Deserialize, Clone, PartialOrd, PartialEq)]
 pub struct UserJson {
     pub id: String,
     pub name: String,
@@ -77,6 +77,18 @@ pub struct UserJson {
     pub roles: Vec<RoleJson>,
 
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for UserJson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UserJson")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("groups", &self.groups)
+            .field("roles", &self.roles)
+            .field("password", &crate::secret::optional(&self.password))
+            .finish()
+    }
 }
 
 #[derive(Deserialize, Clone, Debug, PartialOrd, PartialEq)]

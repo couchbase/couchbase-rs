@@ -130,7 +130,7 @@ impl Group {
 }
 
 /// A Couchbase user definition.
-#[derive(Debug, Clone, PartialOrd, Eq, PartialEq)]
+#[derive(Clone, PartialOrd, Eq, PartialEq)]
 pub struct User {
     /// The username.
     pub username: String,
@@ -142,6 +142,18 @@ pub struct User {
     pub roles: Vec<Role>,
 
     pub(crate) password: Option<String>,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("groups", &self.groups)
+            .field("roles", &self.roles)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl User {
@@ -324,5 +336,18 @@ impl From<mgmtx::user::Group> for Group {
             roles: group.roles.into_iter().map(Role::from).collect(),
             ldap_group_reference: group.ldap_group_reference,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_debug_hides_password() {
+        let user = User::new("user", "User", vec![]).password("S3CR3T");
+        let rendered = format!("{user:?} {user:#?}");
+        assert!(!rendered.contains("S3CR3T"), "{rendered}");
+        assert!(rendered.contains("<redacted>"), "{rendered}");
     }
 }

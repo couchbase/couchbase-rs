@@ -955,12 +955,22 @@ impl<'a> From<&DeleteGroupOptions<'a>> for mgmtx::options::DeleteGroupOptions<'a
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ChangePasswordOptions<'a> {
     pub new_password: &'a str,
     pub on_behalf_of: Option<&'a OnBehalfOfInfo>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+}
+
+impl std::fmt::Debug for ChangePasswordOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangePasswordOptions")
+            .field("new_password", &crate::secret::Secret)
+            .field("on_behalf_of", &self.on_behalf_of)
+            .field("retry_strategy", &self.retry_strategy)
+            .finish()
+    }
 }
 
 impl<'a> ChangePasswordOptions<'a> {

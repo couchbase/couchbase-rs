@@ -28,17 +28,27 @@ pub enum AuthMechanism {
     OAuthBearer,
 }
 
-impl From<AuthMechanism> for Vec<u8> {
-    fn from(value: AuthMechanism) -> Vec<u8> {
-        let txt = match value {
+impl AuthMechanism {
+    pub fn name(&self) -> &'static str {
+        match self {
             AuthMechanism::Plain => "PLAIN",
             AuthMechanism::ScramSha1 => "SCRAM-SHA1",
             AuthMechanism::ScramSha256 => "SCRAM-SHA256",
             AuthMechanism::ScramSha512 => "SCRAM-SHA512",
             AuthMechanism::OAuthBearer => "OAUTHBEARER",
-        };
+        }
+    }
+}
 
-        txt.into()
+impl std::fmt::Display for AuthMechanism {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl From<AuthMechanism> for Vec<u8> {
+    fn from(value: AuthMechanism) -> Vec<u8> {
+        value.name().into()
     }
 }
 

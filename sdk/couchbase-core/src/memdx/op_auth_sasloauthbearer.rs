@@ -21,11 +21,21 @@ use crate::memdx::error;
 use crate::memdx::op_auth_saslplain::OpSASLPlainEncoder;
 use crate::memdx::pendingop::run_op_future_with_deadline;
 use crate::memdx::request::SASLAuthRequest;
+use crate::secret::Secret;
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SASLOAuthBearerOptions {
     pub token: String,
     pub deadline: tokio::time::Instant,
+}
+
+impl std::fmt::Debug for SASLOAuthBearerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SASLOAuthBearerOptions")
+            .field("token", &Secret)
+            .field("deadline", &self.deadline)
+            .finish()
+    }
 }
 
 impl SASLOAuthBearerOptions {

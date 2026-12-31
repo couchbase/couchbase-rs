@@ -81,6 +81,7 @@ impl<C: Client> Search<C> {
 
         let mut req = Request::new(method, format!("{}/{}", self.endpoint, path.into()))
             .auth(auth)
+            .service(crate::service_type::ServiceType::SEARCH)
             .user_agent(self.user_agent.clone())
             .content_type(content_type.into())
             .body(body);

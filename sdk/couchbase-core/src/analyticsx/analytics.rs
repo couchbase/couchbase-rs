@@ -58,6 +58,7 @@ impl<C: Client> Query<C> {
 
         Request::new(method, format!("{}/{}", self.endpoint, path.into()))
             .auth(auth)
+            .service(crate::service_type::ServiceType::ANALYTICS)
             .user_agent(self.user_agent.clone())
             .content_type(content_type.into())
             .body(body)

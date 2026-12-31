@@ -52,7 +52,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
 
-use crate::authenticator::Authenticator;
+use crate::authenticator::{log_credentials_updated, Authenticator};
 use crate::clients::tracing_client::{CouchbaseTracingClient, TracingClient, TracingClientBackend};
 use std::mem::take;
 
@@ -446,11 +446,13 @@ impl CouchbaseClusterBackend {
             None
         };
 
+        let identity = authenticator.identity();
         self.agent_manager
             .reconfigure_agents(
                 ReconfigureAgentOptions::new(authenticator.into()).tls_config(tls_config),
             )
             .await;
+        log_credentials_updated(&identity);
 
         Ok(())
     }

@@ -46,13 +46,15 @@ use crate::kvclientpool::{KvClientPool, KvClientPoolOptions, StdKvClientPool};
 use crate::log_redaction::{
     self, metadata, not_sensitive, system_data, system_data_list, user_data,
 };
+use crate::logging::config::{log_first_config, ConfigMechanism, ConfigScope, ConfigSource};
+use crate::logging::kv::{ConnectFailed, Connected, KvEndpoint, OpenReason};
 use crate::memdx::client::Client;
 use crate::memdx::opcode::OpCode;
 use crate::memdx::packet::ResponsePacket;
 use crate::memdx::request::GetClusterConfigRequest;
 use crate::mgmtcomponent::{MgmtComponent, MgmtComponentConfig, MgmtComponentOptions};
 use crate::mgmtx::options::{GetTerseBucketConfigOptions, GetTerseClusterConfigOptions};
-use crate::networktypeheuristic::NetworkTypeHeuristic;
+use crate::networktypeheuristic::NetworkSelection;
 use crate::nmvbhandler::{ConfigUpdater, StdNotMyVbucketConfigHandler};
 use crate::options::agent::{AgentOptions, ReconfigureAgentOptions};
 use crate::parsedconfig::{ParsedConfig, ParsedConfigBucketFeature, ParsedConfigFeature};
@@ -67,6 +69,8 @@ use crate::vbucketrouter::{
 };
 use crate::{httpx, mgmtx};
 
+use crate::client_ids::InstanceId;
+use crate::logging::outcome::CloseReason;
 use byteorder::BigEndian;
 use futures::executor::block_on;
 use std::env;
@@ -100,6 +104,7 @@ use tokio::sync::broadcast::{Receiver, Sender};
 use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, timeout_at, Instant};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 struct AgentState {
@@ -120,6 +125,7 @@ struct AgentState {
     http_idle_connection_timeout: Duration,
     http_max_idle_connections_per_host: Option<usize>,
     tcp_keep_alive_time: Duration,
+    instance_id: InstanceId,
 }
 
 impl Display for AgentState {
@@ -147,6 +153,7 @@ type AgentCollectionResolver = CollectionResolverCached<CollectionResolverMemd<A
 pub(crate) struct AgentInner {
     state: Arc<Mutex<AgentState>>,
     bucket: Option<String>,
+    config_scope: ConfigScope,
 
     cfg_manager: Arc<ConfigManagerMemd<AgentClientManager>>,
     conn_mgr: Arc<AgentClientManager>,
@@ -172,10 +179,15 @@ pub(crate) struct AgentInner {
     pub(crate) tracing: Arc<TracingComponent>,
 }
 
+/// So a first-config attempt's own deadline normally fires before this timeout.
+const FIRST_CONFIG_TIMEOUT_GRACE: Duration = Duration::from_millis(500);
+
 pub struct Agent {
     pub(crate) inner: Arc<AgentInner>,
     user_agent: String,
     id: String,
+    /// Cancelled on drop, before connections close.
+    sdk_shutdown: CancellationToken,
 }
 
 impl AgentInner {
@@ -226,7 +238,7 @@ impl AgentInner {
     pub async fn apply_config(&self, config: ParsedConfig) {
         let mut state = self.state.lock().await;
 
-        info!(
+        debug!(
             "Agent applying updated config: rev_id={rev_id}, rev_epoch={rev_epoch}",
             rev_id = config.rev_id,
             rev_epoch = config.rev_epoch
@@ -250,7 +262,11 @@ impl AgentInner {
 
         if let Err(e) = self
             .conn_mgr
-            .update_endpoints(agent_component_configs.kv_targets.clone(), true)
+            .update_endpoints(
+                agent_component_configs.kv_targets.clone(),
+                true,
+                Some((state.latest_config.rev_epoch, state.latest_config.rev_id)),
+            )
             .await
         {
             error!(
@@ -274,7 +290,11 @@ impl AgentInner {
 
         if let Err(e) = self
             .conn_mgr
-            .update_endpoints(agent_component_configs.kv_targets, false)
+            .update_endpoints(
+                agent_component_configs.kv_targets,
+                false,
+                Some((state.latest_config.rev_epoch, state.latest_config.rev_id)),
+            )
             .await
         {
             error!(
@@ -357,21 +377,23 @@ impl AgentInner {
 }
 
 impl ConfigUpdater for AgentInner {
-    async fn apply_terse_config(&self, config: &[u8], source_hostname: &str) {
-        let config = match cbconfig::parse::parse_terse_config(config, source_hostname) {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                debug!("Failed to parse NMVB config: {}", user_data(&e));
-                return;
-            }
-        };
-
-        let parsed_config = match ConfigParser::parse_terse_config(config, source_hostname) {
-            Ok(cfg) => cfg,
-            Err(_e) => {
-                // TODO: log
-                return;
-            }
+    async fn apply_terse_config(
+        &self,
+        config: &[u8],
+        source_hostname: &str,
+        source_node: Option<&str>,
+    ) {
+        let source = ConfigSource::new(
+            source_node.unwrap_or("unknown node"),
+            ConfigMechanism::NotMyVbucket,
+        );
+        let Ok(parsed_config) = ConfigParser::parse_received_config(
+            config,
+            source_hostname,
+            source,
+            &self.config_scope,
+        ) else {
+            return;
         };
 
         if let Some(config) = self.cfg_manager.out_of_band_config(parsed_config) {
@@ -380,33 +402,27 @@ impl ConfigUpdater for AgentInner {
     }
 }
 
-const MAX_KV_CLIENT_NAME_LEN: usize = 200;
-
-/// Truncates the user agent for KV HELLO if it's >200 characters long
-fn short_user_agent(user_agent: &str) -> String {
-    if user_agent.len() <= MAX_KV_CLIENT_NAME_LEN {
-        return user_agent.to_string();
-    }
-
-    user_agent.chars().take(MAX_KV_CLIENT_NAME_LEN).collect()
-}
-
 impl Agent {
     pub async fn new(opts: AgentOptions) -> Result<Self> {
         Self::apply_log_redaction(&opts);
+        let sdk_shutdown = opts
+            .sdk_shutdown
+            .as_ref()
+            .map(CancellationToken::child_token)
+            .unwrap_or_default();
 
         let build_version = env!("CARGO_PKG_VERSION");
         let user_agent = format!("rust/{build_version} ({OS} {ARCH})");
-        let kv_client_name = short_user_agent(&user_agent);
+        let instance_id = opts.instance_id;
         let agent_id = Uuid::new_v4().to_string();
         info!(
-            "Core SDK Version: {} - Agent ID: {}",
+            "Core SDK Version: {} - instance {} - Agent ID: {}",
             // The SDK version, OS and architecture, with nothing the application supplied.
             not_sensitive(&user_agent),
+            not_sensitive(&instance_id),
             &agent_id
         );
-        // The values that need redaction are tagged inside the rendered options
-        info!(
+        debug!(
             "Agent Options {}",
             not_sensitive(&opts.to_string_redacted())
         );
@@ -428,6 +444,7 @@ impl Agent {
         };
 
         let mut state = AgentState {
+            instance_id,
             bucket: opts.bucket_name.clone(),
             authenticator: opts.authenticator.clone(),
             num_pool_connections: opts.kv_config.num_connections,
@@ -468,35 +485,38 @@ impl Agent {
             &opts.seed_config.http_addrs,
             &state,
         );
+        let scope = ConfigScope::new(bucket_name.clone());
         let (first_config, cfg_source_host_port) = Self::get_first_config(
-            kv_client_name.clone(),
+            user_agent.clone(),
             first_kv_client_configs,
             &state,
             first_http_client_configs,
             http_client.clone(),
             err_map_component.clone(),
-            connect_timeout,
+            &scope,
         )
         .await?;
 
         state.latest_config = first_config.clone();
+        log_first_config(
+            &scope,
+            first_config.revision(),
+            first_config.source.as_ref(),
+            &first_config.raw,
+        );
 
-        let network_type = if let Some(network) = opts.network {
-            if network == "auto" || network.is_empty() {
-                NetworkTypeHeuristic::identify(&state.latest_config, &cfg_source_host_port)
-            } else {
-                network
-            }
-        } else {
-            NetworkTypeHeuristic::identify(&state.latest_config, &cfg_source_host_port)
-        };
-        info!(
+        let network = NetworkSelection::select(
+            &state.latest_config,
+            opts.network.as_deref(),
+            &cfg_source_host_port,
+        );
+        network.log(&scope);
+        debug!(
             "Agent {} identified network type: {}",
             &agent_id,
-            // "default", or the name of an alternate address network from the cluster config.
-            user_data(&network_type)
+            system_data(&network.network)
         );
-        state.network_type = network_type;
+        state.network_type = network.network;
 
         let agent_component_configs = AgentInner::gen_agent_component_configs_locked(&state);
 
@@ -511,7 +531,7 @@ impl Agent {
         let (unsolicited_packet_tx, mut unsolicited_packet_rx) = mpsc::unbounded_channel();
 
         let conn_mgr_id = Uuid::new_v4().to_string();
-        info!(
+        debug!(
             "Agent {} creating kv endpoint client manager {}",
             &agent_id, &conn_mgr_id
         );
@@ -523,7 +543,8 @@ impl Agent {
                 num_pool_connections,
                 connect_throttle_period: opts.kv_config.connect_throttle_timeout,
                 bootstrap_options: KvClientBootstrapOptions {
-                    client_name: kv_client_name.clone(),
+                    user_agent: user_agent.clone(),
+                    instance_id,
                     disable_error_map: state.disable_error_map,
                     disable_mutation_tokens: state.disable_mutation_tokens,
                     disable_server_durations: state.disable_server_durations,
@@ -535,6 +556,7 @@ impl Agent {
                     connect_timeout,
                 },
                 unsolicited_packet_tx: Some(unsolicited_packet_tx),
+                sdk_shutdown: sdk_shutdown.clone(),
                 orphan_handler: opts.orphan_response_handler,
                 endpoints: agent_component_configs.kv_targets,
                 authenticator: opts.authenticator,
@@ -552,6 +574,7 @@ impl Agent {
                 kv_client_manager: conn_mgr.clone(),
                 first_config,
                 fetch_timeout: opts.config_poller_config.fetch_timeout,
+                scope: scope.clone(),
             },
         ));
         let vb_router = Arc::new(StdVbucketRouter::new(
@@ -584,7 +607,7 @@ impl Agent {
         );
 
         let mgmt_id = Uuid::new_v4().to_string();
-        info!("Agent {} creating mgmt component {}", &agent_id, &mgmt_id);
+        debug!("Agent {} creating mgmt component {}", &agent_id, &mgmt_id);
         let mgmt = MgmtComponent::new(
             retry_manager.clone(),
             http_client.clone(),
@@ -597,7 +620,7 @@ impl Agent {
         );
 
         let analytics_id = Uuid::new_v4().to_string();
-        info!(
+        debug!(
             "Agent {} creating analytics component {}",
             &agent_id, &analytics_id
         );
@@ -612,7 +635,7 @@ impl Agent {
         ));
 
         let query_id = Uuid::new_v4().to_string();
-        info!("Agent {} creating query component {}", &agent_id, &query_id);
+        debug!("Agent {} creating query component {}", &agent_id, &query_id);
         let query = Arc::new(QueryComponent::new(
             retry_manager.clone(),
             http_client.clone(),
@@ -625,7 +648,7 @@ impl Agent {
         ));
 
         let search_id = Uuid::new_v4().to_string();
-        info!(
+        debug!(
             "Agent {} creating search component {}",
             &agent_id, &search_id
         );
@@ -653,6 +676,7 @@ impl Agent {
         let inner = Arc::new(AgentInner {
             state,
             bucket: bucket_name,
+            config_scope: scope,
             cfg_manager: cfg_manager.clone(),
             conn_mgr,
             vb_router,
@@ -690,6 +714,7 @@ impl Agent {
             inner,
             user_agent,
             id: agent_id.clone(),
+            sdk_shutdown,
         };
 
         info!("Agent {agent_id} created");
@@ -737,26 +762,36 @@ impl Agent {
     }
 
     async fn get_first_config<C: httpx::client::Client>(
-        client_name: String,
+        user_agent: String,
         kv_targets: HashMap<String, KvTarget>,
         state: &AgentState,
         http_configs: HashMap<String, FirstHttpConfig>,
         http_client: Arc<C>,
         err_map_component: Arc<ErrMapComponent>,
-        connect_timeout: Duration,
+        scope: &ConfigScope,
     ) -> Result<(ParsedConfig, String)> {
+        let connect_timeout = state.kv_connect_timeout;
+        let mut round: u32 = 0;
         loop {
+            round += 1;
             for target in kv_targets.values() {
                 let host = &target.address;
+                let endpoint = KvEndpoint {
+                    remote: host,
+                    tls: target.tls_config.is_some(),
+                    bucket: state.bucket.as_deref(),
+                };
+                let attempt_start = Instant::now();
                 let err_map_component_clone = err_map_component.clone();
                 let timeout_result = timeout(
-                    connect_timeout,
+                    connect_timeout + FIRST_CONFIG_TIMEOUT_GRACE,
                     StdKvClient::new(KvClientOptions {
                         address: target.clone(),
                         authenticator: state.authenticator.clone(),
                         selected_bucket: state.bucket.clone(),
                         bootstrap_options: KvClientBootstrapOptions {
-                            client_name: client_name.clone(),
+                            user_agent: user_agent.clone(),
+                            instance_id: state.instance_id,
                             disable_error_map: state.disable_error_map,
                             disable_mutation_tokens: true,
                             disable_server_durations: true,
@@ -772,8 +807,8 @@ impl Agent {
                         orphan_handler: None,
                         on_close_tx: None,
                         disable_decompression: false,
-                        id: Uuid::new_v4().to_string(),
                         tracing: Default::default(),
+                        log_context: Default::default(),
                     }),
                 )
                 .await;
@@ -782,21 +817,33 @@ impl Agent {
                     Ok(client_result) => match client_result {
                         Ok(client) => client,
                         Err(e) => {
-                            match e.source() {
-                                Some(source) => warn!(
-                                    "Failed to connect to endpoint: {} - {}",
-                                    user_data(&e),
-                                    user_data(source)
-                                ),
-                                None => {
-                                    warn!("Failed to connect to endpoint: {}", user_data(&e))
-                                }
-                            }
+                            ConnectFailed::from_error(endpoint, round, &e, attempt_start.elapsed())
+                                .with_reason(OpenReason::FirstConfig)
+                                .log();
                             continue;
                         }
                     },
-                    Err(_e) => continue,
+                    Err(_elapsed) => {
+                        ConnectFailed::timed_out(
+                            endpoint,
+                            round,
+                            connect_timeout,
+                            attempt_start.elapsed(),
+                        )
+                        .with_reason(OpenReason::FirstConfig)
+                        .log();
+                        continue;
+                    }
                 };
+                Connected {
+                    endpoint,
+                    local: client.local_addr(),
+                    connection_id: client.connection_id(),
+                    attempt: round,
+                    info: client.connect_info(),
+                    reason: Some(OpenReason::FirstConfig),
+                }
+                .log();
 
                 let raw_config = match client
                     .get_cluster_config(GetClusterConfigRequest {
@@ -805,27 +852,31 @@ impl Agent {
                     .await
                 {
                     Ok(resp) => resp.config,
-                    Err(_e) => continue,
+                    Err(e) => {
+                        let _ = client
+                            .close(CloseReason::FirstConfigFailed(
+                                crate::error::Error::new_contextual_memdx_error(e),
+                            ))
+                            .await;
+                        continue;
+                    }
                 };
 
-                client.close().await?;
+                client.close(CloseReason::FirstConfigFetched).await?;
 
-                let config =
-                    match cbconfig::parse::parse_terse_config(&raw_config, host.host.as_str()) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            debug!(
-                                "Failed to parse config from {}: {}",
-                                system_data(&host.host),
-                                user_data(&e)
-                            );
-                            continue;
-                        }
-                    };
-
-                match ConfigParser::parse_terse_config(config, host.host.as_str()) {
+                let host_port = if host.host.contains(':') && !host.host.starts_with('[') {
+                    format!("[{}]:{}", host.host, host.port)
+                } else {
+                    format!("{}:{}", host.host, host.port)
+                };
+                match ConfigParser::parse_received_config(
+                    &raw_config,
+                    host.host.as_str(),
+                    ConfigSource::new(host_port.clone(), ConfigMechanism::Bootstrap),
+                    scope,
+                ) {
                     Ok(c) => {
-                        return Ok((c, format!("{}:{}", host.host, host.port)));
+                        return Ok((c, host_port));
                     }
                     Err(_e) => continue,
                 };
@@ -855,6 +906,7 @@ impl Agent {
                     endpoint_config.user_agent.clone(),
                     auth,
                     endpoint_config.bucket_name.clone(),
+                    scope,
                 )
                 .await
                 {
@@ -878,46 +930,44 @@ impl Agent {
         user_agent: String,
         auth: Auth,
         bucket_name: Option<String>,
+        scope: &ConfigScope,
     ) -> Result<ParsedConfig> {
         debug!("Polling config from {}", system_data(&endpoint));
 
         let host_port = get_host_port_from_uri(&endpoint)?;
         let hostname = get_hostname_from_host_port(&host_port)?;
 
-        let parsed = if let Some(bucket_name) = bucket_name {
-            let config = mgmtx::mgmt::Management {
-                http_client,
-                user_agent,
-                endpoint: endpoint.clone(),
-                canonical_endpoint: endpoint.clone(),
-                auth,
-                tracing: Default::default(),
-            }
-            .get_terse_bucket_config(&GetTerseBucketConfigOptions {
-                bucket_name: &bucket_name,
-                on_behalf_of_info: None,
-            })
-            .await
-            .map_err(Error::from)?;
-
-            ConfigParser::parse_terse_config(config, &hostname)?
-        } else {
-            let config = mgmtx::mgmt::Management {
-                http_client,
-                user_agent,
-                endpoint: endpoint.clone(),
-                canonical_endpoint: endpoint.clone(),
-                auth,
-                tracing: Default::default(),
-            }
-            .get_terse_cluster_config(&GetTerseClusterConfigOptions {
-                on_behalf_of_info: None,
-            })
-            .await
-            .map_err(Error::from)?;
-
-            ConfigParser::parse_terse_config(config, &hostname)?
+        let management = mgmtx::mgmt::Management {
+            http_client,
+            user_agent,
+            endpoint: endpoint.clone(),
+            canonical_endpoint: endpoint.clone(),
+            auth,
+            tracing: Default::default(),
         };
+        let raw = if let Some(bucket_name) = &bucket_name {
+            management
+                .get_terse_bucket_config_bytes(&GetTerseBucketConfigOptions {
+                    bucket_name,
+                    on_behalf_of_info: None,
+                })
+                .await
+                .map_err(Error::from)?
+        } else {
+            management
+                .get_terse_cluster_config_bytes(&GetTerseClusterConfigOptions {
+                    on_behalf_of_info: None,
+                })
+                .await
+                .map_err(Error::from)?
+        };
+
+        let parsed = ConfigParser::parse_received_config(
+            &raw,
+            &hostname,
+            ConfigSource::new(host_port, ConfigMechanism::HttpBootstrap),
+            scope,
+        )?;
 
         Ok(parsed)
     }
@@ -1022,6 +1072,7 @@ struct FirstHttpConfig {
 
 impl Drop for Agent {
     fn drop(&mut self) {
+        self.sdk_shutdown.cancel();
         debug!(
             "Dropping agent {}, {} strong references remain",
             not_sensitive(&self.id),

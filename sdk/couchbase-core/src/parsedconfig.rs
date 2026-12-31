@@ -17,7 +17,9 @@
  */
 
 use crate::clusterlabels::ClusterLabels;
+use crate::logging::config::{ConfigSource, Revision};
 use crate::vbucketmap::VbucketMap;
+use bytes::Bytes;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -149,6 +151,9 @@ pub(crate) struct ParsedConfig {
     pub features: Vec<ParsedConfigFeature>,
 
     pub cluster_labels: Option<ClusterLabels>,
+
+    pub raw: Bytes,
+    pub source: Option<ConfigSource>,
 }
 
 impl Default for ParsedConfig {
@@ -161,11 +166,20 @@ impl Default for ParsedConfig {
             nodes: vec![],
             features: vec![],
             cluster_labels: None,
+            raw: Bytes::new(),
+            source: None,
         }
     }
 }
 
 impl ParsedConfig {
+    pub(crate) fn revision(&self) -> Revision {
+        Revision {
+            epoch: self.rev_epoch,
+            rev: self.rev_id,
+        }
+    }
+
     pub fn is_versioned(&self) -> bool {
         self.rev_epoch > 0 && self.rev_id > 0
     }

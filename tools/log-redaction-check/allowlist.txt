@@ -46,6 +46,10 @@ sleep
 to_sleep
 attempt_idx
 idx
+# KV connection endings: the requests in flight when it closed, and the babysitter's throttle
+# period.
+in_flight
+connect_throttle_period
 strong_count
 is_some
 reporter_interval

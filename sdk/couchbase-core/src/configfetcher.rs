@@ -26,6 +26,7 @@ use crate::kvclient_ops::KvClientOps;
 use crate::kvclientpool::KvClientPool;
 use crate::kvendpointclientmanager::KvEndpointClientManager;
 use crate::log_redaction::{not_redacted, system_data};
+use crate::logging::config::{ConfigMechanism, ConfigScope, ConfigSource};
 use crate::memdx::hello_feature::HelloFeature;
 use crate::memdx::request::{GetClusterConfigKnownVersion, GetClusterConfigRequest};
 use crate::parsedconfig::ParsedConfig;
@@ -43,11 +44,13 @@ pub(crate) const DEBUG_CONFIG_ENV_VAR: &str = "RSCBC_DEBUG_CONFIG";
 pub(crate) struct ConfigFetcherMemd<M: KvEndpointClientManager> {
     kv_client_manager: Arc<M>,
     fetch_timeout: Duration,
+    scope: ConfigScope,
 }
 
 pub(crate) struct ConfigFetcherMemdOptions<M: KvEndpointClientManager> {
     pub kv_client_manager: Arc<M>,
     pub fetch_timeout: Duration,
+    pub scope: ConfigScope,
 }
 
 impl<M: KvEndpointClientManager> ConfigFetcherMemd<M> {
@@ -55,6 +58,7 @@ impl<M: KvEndpointClientManager> ConfigFetcherMemd<M> {
         Self {
             kv_client_manager: opts.kv_client_manager.clone(),
             fetch_timeout: opts.fetch_timeout,
+            scope: opts.scope,
         }
     }
     pub(crate) async fn poll_one(
@@ -62,6 +66,7 @@ impl<M: KvEndpointClientManager> ConfigFetcherMemd<M> {
         endpoint: &str,
         rev_id: i64,
         rev_epoch: i64,
+        mechanism: ConfigMechanism,
         skip_fetch_cb: impl FnOnce(Arc<KvClientManagerClientType<M>>) -> bool,
     ) -> crate::error::Result<Option<ParsedConfig>> {
         let client = self.kv_client_manager.get_endpoint_client(endpoint).await?;
@@ -93,14 +98,21 @@ impl<M: KvEndpointClientManager> ConfigFetcherMemd<M> {
             return Ok(None);
         }
 
-        let config = cbconfig::parse::parse_terse_config(&resp.config, hostname)?;
-
         if env::var(DEBUG_CONFIG_ENV_VAR).is_ok() {
             // Not annotated: the dump exists to show exactly what the server sent, and is an
             // opt-in debugging aid rather than something a deployment leaves on.
-            trace!("Fetcher fetched new config {:?}", not_redacted(&config));
+            trace!(
+                "Fetcher fetched new config {}",
+                not_redacted(&String::from_utf8_lossy(&resp.config))
+            );
         }
 
-        Ok(Some(ConfigParser::parse_terse_config(config, hostname)?))
+        let source = ConfigSource::new(client.remote_addr().to_string(), mechanism);
+        Ok(Some(ConfigParser::parse_received_config(
+            &resp.config,
+            hostname,
+            source,
+            &self.scope,
+        )?))
     }
 }

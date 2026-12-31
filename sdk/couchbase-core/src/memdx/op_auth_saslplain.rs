@@ -25,6 +25,7 @@ use crate::memdx::error::Result;
 use crate::memdx::pendingop::{run_op_future_with_deadline, StandardPendingOp};
 use crate::memdx::request::SASLAuthRequest;
 use crate::memdx::response::SASLAuthResponse;
+use crate::secret::Secret;
 
 pub trait OpSASLPlainEncoder {
     fn sasl_auth<D>(
@@ -36,11 +37,21 @@ pub trait OpSASLPlainEncoder {
         D: Dispatcher;
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SASLAuthPlainOptions {
     pub username: String,
     pub password: String,
     pub deadline: Instant,
+}
+
+impl std::fmt::Debug for SASLAuthPlainOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SASLAuthPlainOptions")
+            .field("username", &self.username)
+            .field("password", &Secret)
+            .field("deadline", &self.deadline)
+            .finish()
+    }
 }
 
 impl SASLAuthPlainOptions {

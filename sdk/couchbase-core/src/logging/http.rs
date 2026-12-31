@@ -1,0 +1,593 @@
+/*
+ *
+ *  * Copyright (c) 2025 Couchbase, Inc.
+ *  *
+ *  * Licensed under the Apache License, Version 2.0 (the "License");
+ *  * you may not use this file except in compliance with the License.
+ *  * You may obtain a copy of the License at
+ *  *
+ *  *    http://www.apache.org/licenses/LICENSE-2.0
+ *  *
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS,
+ *  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *  * See the License for the specific language governing permissions and
+ *  * limitations under the License.
+ *
+ */
+
+use crate::log_redaction::{not_sensitive, system_data, user_data};
+use crate::logging::outcome::{
+    for_each_in_chain, CompactDuration, ConnectFailureCategory, ConnectStage, ErrorChain,
+};
+use crate::service_type::ServiceType;
+use std::error::Error as StdError;
+use std::fmt::{self, Display, Formatter};
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tracing::warn;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HttpConnectionFailure {
+    ConnectFailed {
+        stage: Option<ConnectStage>,
+        category: ConnectFailureCategory,
+    },
+    UnexpectedDisconnect,
+}
+
+/// Over HTTPS reqwest's connect timeout covers TCP and TLS together, so only a refusal or a TLS
+/// error gives the stage.
+pub(crate) fn classify(err: &reqwest::Error) -> Option<HttpConnectionFailure> {
+    let chain = ErrorChain::of(err);
+    if err.is_connect() {
+        let https = err.url().is_some_and(|u| u.scheme() == "https");
+        let stage = if chain.tls {
+            Some(ConnectStage::Tls)
+        } else if chain.refused || !https {
+            Some(ConnectStage::Tcp)
+        } else {
+            None
+        };
+        let category = if chain.timed_out || err.is_timeout() {
+            ConnectFailureCategory::ConnectTimeout
+        } else if chain.refused {
+            ConnectFailureCategory::ConnectionRefused
+        } else if chain.tls {
+            ConnectFailureCategory::TlsFailure
+        } else {
+            ConnectFailureCategory::Other
+        };
+        return Some(HttpConnectionFailure::ConnectFailed { stage, category });
+    }
+
+    if chain.tls || is_disconnect(err) {
+        return Some(HttpConnectionFailure::UnexpectedDisconnect);
+    }
+    None
+}
+
+fn is_disconnect(err: &(dyn StdError + 'static)) -> bool {
+    let mut disconnect = false;
+    for_each_in_chain(err, |e| {
+        if let Some(hyper_err) = e.downcast_ref::<hyper::Error>() {
+            if hyper_err.is_incomplete_message() {
+                disconnect = true;
+            }
+        }
+        if let Some(io_err) = e.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    // A keepalive timeout. reqwest's own timeouts are not `io::Error`s.
+                    | io::ErrorKind::TimedOut
+            ) {
+                disconnect = true;
+            }
+        }
+    });
+    disconnect
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HttpEndpoint {
+    pub service: Option<ServiceType>,
+    pub remote: String,
+    pub tls: bool,
+}
+
+impl HttpEndpoint {
+    /// Host and port only: the path can name buckets, indexes and users.
+    pub(crate) fn from_url(service: Option<ServiceType>, url: &reqwest::Url) -> Option<Self> {
+        let host = url.host()?;
+        let remote = match url.port_or_known_default() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        Some(Self {
+            service,
+            remote,
+            tls: url.scheme() == "https",
+        })
+    }
+
+    pub(crate) fn with_remote_addr(mut self, addr: Option<SocketAddr>) -> Self {
+        if let Some(addr) = addr {
+            self.remote = addr.to_string();
+        }
+        self
+    }
+
+    fn service_name(&self) -> &'static str {
+        match &self.service {
+            Some(s) if *s == ServiceType::QUERY => "query",
+            Some(s) if *s == ServiceType::SEARCH => "search",
+            Some(s) if *s == ServiceType::ANALYTICS => "analytics",
+            Some(s) if *s == ServiceType::MGMT => "management",
+            Some(s) if *s == ServiceType::EVENTING => "eventing",
+            _ => "HTTP service",
+        }
+    }
+}
+
+/// Skips reqwest's top-level message, which carries the full URL.
+struct ErrorText<'a>(&'a reqwest::Error);
+
+impl Display for ErrorText<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let Some(source) = self.0.source() else {
+            return write!(f, "{}", self.0);
+        };
+        let mut texts: Vec<String> = Vec::new();
+        for_each_in_chain(source, |e| {
+            let text = e.to_string();
+            if texts.last() != Some(&text) {
+                texts.push(text);
+            }
+        });
+        f.write_str(&texts.join(": "))
+    }
+}
+
+pub(crate) struct HttpConnectFailed<'a> {
+    pub endpoint: &'a HttpEndpoint,
+    pub elapsed: Option<Duration>,
+    pub stage: Option<ConnectStage>,
+    pub category: ConnectFailureCategory,
+    pub error: &'a reqwest::Error,
+}
+
+impl Display for HttpConnectFailed<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Failed to connect to {} {} ({})",
+            self.endpoint.service_name(),
+            system_data(&self.endpoint.remote),
+            if self.endpoint.tls { "TLS" } else { "no TLS" },
+        )?;
+        if let Some(elapsed) = self.elapsed {
+            write!(f, " after {}", CompactDuration(elapsed))?;
+        }
+        if let Some(stage) = self.stage {
+            write!(f, ", at stage {stage}")?;
+        }
+        write!(
+            f,
+            ": {} ({})",
+            self.category,
+            user_data(&ErrorText(self.error)),
+        )
+    }
+}
+
+pub(crate) struct HttpDisconnected<'a> {
+    pub endpoint: &'a HttpEndpoint,
+    pub error: &'a reqwest::Error,
+}
+
+impl Display for HttpDisconnected<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let service = self.endpoint.service_name();
+        let mut chars = service.chars();
+        if let Some(first) = chars.next() {
+            write!(f, "{}{}", first.to_ascii_uppercase(), chars.as_str())?;
+        }
+        write!(
+            f,
+            " connection to {} disconnected unexpectedly with a request in flight: {}",
+            system_data(&self.endpoint.remote),
+            user_data(&ErrorText(self.error)),
+        )
+    }
+}
+
+/// reqwest doesn't say whether a request used a pooled connection, so an idle connection closed
+/// just as a request is written on it is logged as an unexpected disconnect.
+pub(crate) fn report_request_error(
+    service: Option<&ServiceType>,
+    remote_addr: Option<SocketAddr>,
+    elapsed: Option<Duration>,
+    err: &reqwest::Error,
+) {
+    let Some(failure) = classify(err) else {
+        return;
+    };
+    // Errors reading a body have no URL.
+    let endpoint = match err
+        .url()
+        .and_then(|url| HttpEndpoint::from_url(service.cloned(), url))
+    {
+        Some(endpoint) => endpoint.with_remote_addr(remote_addr),
+        None => match remote_addr {
+            Some(addr) => HttpEndpoint {
+                service: service.cloned(),
+                remote: addr.to_string(),
+                tls: false,
+            },
+            None => return,
+        },
+    };
+    match failure {
+        HttpConnectionFailure::ConnectFailed { stage, category } => {
+            let line = HttpConnectFailed {
+                endpoint: &endpoint,
+                elapsed,
+                stage,
+                category,
+                error: err,
+            };
+            warn!("{}", not_sensitive(&line));
+        }
+        HttpConnectionFailure::UnexpectedDisconnect => {
+            let line = HttpDisconnected {
+                endpoint: &endpoint,
+                error: err,
+            };
+            warn!("{}", not_sensitive(&line));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::httpx::client::{Client, ClientConfig, ReqwestClient};
+    use crate::httpx::error::Result as HttpxResult;
+    use crate::httpx::request::Request;
+    use crate::httpx::response::Response;
+    use crate::log_redaction::tests::ScopedLogRedaction;
+    use crate::test_support::{at_level, capture_logs};
+    use futures::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    pub(crate) async fn closed_port() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr
+    }
+
+    pub(crate) async fn serve_once(reply: &'static [u8]) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(reply).await;
+            let _ = sock.flush().await;
+            drop(sock);
+        });
+        addr
+    }
+
+    async fn reset_after_request() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            #[allow(deprecated)]
+            sock.set_linger(Some(Duration::ZERO)).unwrap();
+            drop(sock);
+        });
+        addr
+    }
+
+    async fn get(url: String) -> reqwest::Error {
+        reqwest::Client::new().get(url).send().await.unwrap_err()
+    }
+
+    #[test]
+    fn refused_is_a_tcp_connect_failure() {
+        let rt = runtime();
+        let err = rt.block_on(async { get(format!("http://{}/", closed_port().await)).await });
+        assert_eq!(
+            classify(&err),
+            Some(HttpConnectionFailure::ConnectFailed {
+                stage: Some(ConnectStage::Tcp),
+                category: ConnectFailureCategory::ConnectionRefused,
+            }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn an_https_connect_timeout_has_no_stage() {
+        let rt = runtime();
+        let err = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((sock, _)) = listener.accept().await {
+                    held.push(sock);
+                }
+            });
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_millis(200))
+                .build()
+                .unwrap()
+                .get(format!("https://{addr}/"))
+                .send()
+                .await
+                .unwrap_err()
+        });
+        assert_eq!(
+            classify(&err),
+            Some(HttpConnectionFailure::ConnectFailed {
+                stage: None,
+                category: ConnectFailureCategory::ConnectTimeout,
+            }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn garbage_from_a_tls_server_is_a_tls_connect_failure() {
+        let rt = runtime();
+        let err = rt.block_on(async {
+            let addr = serve_once(b"this is not a TLS server hello\r\n\r\n").await;
+            get(format!("https://{addr}/")).await
+        });
+        assert!(err.is_connect(), "{err:?}");
+        let failure = classify(&err);
+        // native-tls reports some handshake failures as plain I/O errors, which have no stage
+        // and category Other.
+        #[cfg(not(feature = "native-tls"))]
+        assert_eq!(
+            failure,
+            Some(HttpConnectionFailure::ConnectFailed {
+                stage: Some(ConnectStage::Tls),
+                category: ConnectFailureCategory::TlsFailure,
+            }),
+            "{err:?}"
+        );
+        #[cfg(feature = "native-tls")]
+        assert!(
+            matches!(
+                failure,
+                Some(HttpConnectionFailure::ConnectFailed {
+                    stage: Some(ConnectStage::Tls),
+                    category: ConnectFailureCategory::TlsFailure,
+                }) | Some(HttpConnectionFailure::ConnectFailed {
+                    stage: None,
+                    category: ConnectFailureCategory::Other,
+                })
+            ),
+            "{failure:?} {err:?}"
+        );
+    }
+
+    #[test]
+    fn closed_mid_response_is_an_unexpected_disconnect() {
+        let rt = runtime();
+        let err = rt.block_on(async {
+            let addr = serve_once(b"HTTP/1.1 200 OK\r\nContent-Le").await;
+            get(format!("http://{addr}/")).await
+        });
+        assert!(!err.is_connect(), "{err:?}");
+        assert_eq!(
+            classify(&err),
+            Some(HttpConnectionFailure::UnexpectedDisconnect),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn reset_with_a_request_in_flight_is_an_unexpected_disconnect() {
+        let rt = runtime();
+        let err =
+            rt.block_on(async { get(format!("http://{}/", reset_after_request().await)).await });
+        assert_eq!(
+            classify(&err),
+            Some(HttpConnectionFailure::UnexpectedDisconnect),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_keepalive_timeout_is_a_disconnect_but_a_request_timeout_is_not() {
+        assert!(is_disconnect(&io::Error::from(io::ErrorKind::TimedOut)));
+
+        let err = runtime().block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            reqwest::Client::new()
+                .get(format!("http://{addr}/"))
+                .timeout(Duration::from_millis(100))
+                .send()
+                .await
+                .unwrap_err()
+        });
+        assert!(err.is_timeout(), "{err:?}");
+        assert_eq!(classify(&err), None, "{err:?}");
+    }
+
+    #[test]
+    fn non_connection_errors_are_not_classified_or_logged() {
+        let rt = runtime();
+        let err = rt.block_on(async {
+            let addr = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnot").await;
+            reqwest::Client::new()
+                .get(format!("http://{addr}/"))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap_err()
+        });
+        assert_eq!(classify(&err), None, "{err:?}");
+        let ((), lines) = capture_logs(|| report_request_error(None, None, None, &err));
+        assert!(at_level(&lines, "WARN").is_empty(), "{lines:?}");
+    }
+
+    async fn execute(addr: SocketAddr, service: ServiceType) -> HttpxResult<Response> {
+        ReqwestClient::new(ClientConfig::new())
+            .unwrap()
+            .execute(Request::new(http::Method::GET, format!("http://{addr}/")).service(service))
+            .await
+    }
+
+    #[test]
+    fn execute_logs_a_connect_failure_once_against_the_service() {
+        let _r = ScopedLogRedaction::new(false);
+        let rt = runtime();
+        let addr = rt.block_on(closed_port());
+        let (result, lines) = capture_logs(|| rt.block_on(execute(addr, ServiceType::QUERY)));
+        assert!(result.unwrap_err().is_connect_error());
+        let warn_lines = at_level(&lines, "WARN");
+        assert_eq!(warn_lines.len(), 1, "{lines:?}");
+        assert!(
+            warn_lines[0].starts_with(&format!(
+                "WARN Failed to connect to query {addr} (no TLS) after "
+            )),
+            "{}",
+            warn_lines[0]
+        );
+        assert!(
+            warn_lines[0].contains("at stage tcp: ConnectionRefused ("),
+            "{}",
+            warn_lines[0]
+        );
+        assert!(!warn_lines[0].contains("http://"), "{}", warn_lines[0]);
+    }
+
+    #[test]
+    fn reading_a_body_cut_short_logs_an_unexpected_disconnect() {
+        let _r = ScopedLogRedaction::new(false);
+        let rt = runtime();
+        let addr = rt.block_on(serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial",
+        ));
+        let (result, lines) = capture_logs(|| {
+            rt.block_on(async {
+                execute(addr, ServiceType::SEARCH)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+            })
+        });
+        assert!(result.is_err());
+        let warn_lines = at_level(&lines, "WARN");
+        assert_eq!(warn_lines.len(), 1, "{lines:?}");
+        assert!(
+            warn_lines[0].starts_with(&format!(
+                "WARN Search connection to {addr} disconnected unexpectedly with a request in \
+                 flight: "
+            )),
+            "{}",
+            warn_lines[0]
+        );
+    }
+
+    fn stream_from(reply: &'static [u8]) -> (Vec<u8>, bool, Vec<String>) {
+        let rt = runtime();
+        let addr = rt.block_on(serve_once(reply));
+        let ((body, failed), lines) = capture_logs(|| {
+            rt.block_on(async {
+                let mut stream = execute(addr, ServiceType::SEARCH)
+                    .await
+                    .unwrap()
+                    .bytes_stream();
+                let mut body = Vec::new();
+                let mut failed = false;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(chunk) => body.extend_from_slice(&chunk),
+                        Err(_) => failed = true,
+                    }
+                }
+                (body, failed)
+            })
+        });
+        (body, failed, lines)
+    }
+
+    #[test]
+    fn responses_read_to_the_end_log_nothing() {
+        let rt = runtime();
+        let addr = rt.block_on(serve_once(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\noops!",
+        ));
+        let (body, lines) = capture_logs(|| {
+            rt.block_on(async {
+                execute(addr, ServiceType::QUERY)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap()
+            })
+        });
+        assert_eq!(&body[..], b"oops!");
+        assert!(at_level(&lines, "WARN").is_empty(), "{lines:?}");
+
+        let (body, failed, lines) = stream_from(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+              5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        );
+        assert!(!failed);
+        assert_eq!(body, b"hello world");
+        assert!(at_level(&lines, "WARN").is_empty(), "{lines:?}");
+    }
+
+    #[test]
+    fn chunked_stream_cut_mid_chunk_logs_one_warn() {
+        let _r = ScopedLogRedaction::new(false);
+        let (body, failed, lines) = stream_from(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+              5\r\nhello\r\n20\r\n wor",
+        );
+        assert!(failed);
+        assert!(body.starts_with(b"hello"), "{body:?}");
+        let warn_lines = at_level(&lines, "WARN");
+        assert_eq!(warn_lines.len(), 1, "{lines:?}");
+        assert!(
+            warn_lines[0].starts_with("WARN Search connection to 127.0.0.1:"),
+            "{}",
+            warn_lines[0]
+        );
+        assert!(
+            warn_lines[0].contains("disconnected unexpectedly with a request in flight"),
+            "{}",
+            warn_lines[0]
+        );
+    }
+}
