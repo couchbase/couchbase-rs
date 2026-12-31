@@ -283,7 +283,7 @@ impl Client {
                                         if context.sender.send(Ok(resp)).await.is_err() {
                                             // A persistent op re-registered above would otherwise stay registered.
                                             requests.lock().unwrap().remove(&opaque);
-                                            debug!("Response for opaque {} arrived after its caller stopped waiting", not_sensitive(&opaque));
+                                            debug!("{} response for opaque {} arrived after its caller stopped waiting", opts.client_id, not_sensitive(&opaque));
                                         }
                                     } else if let Some(ref orphan_handler) = opts.orphan_handler {
                                         orphan_handler(

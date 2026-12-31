@@ -47,6 +47,9 @@ pub struct ClientConfig {
     pub max_idle_connections_per_host: Option<usize>,
     /// The TCP keepalive idle time. `None` turns keepalive off.
     pub tcp_keep_alive_time: Option<Duration>,
+    /// TCP connect and TLS handshake timeout. `None` leaves it to the OS (75s+), so a request
+    /// would time out first and a node dropping connection attempts would never be logged.
+    pub connect_timeout: Option<Duration>,
 }
 
 impl ClientConfig {
@@ -66,6 +69,11 @@ impl ClientConfig {
 
     pub fn max_idle_connections_per_host(mut self, max_idle_connections_per_host: usize) -> Self {
         self.max_idle_connections_per_host = Some(max_idle_connections_per_host);
+        self
+    }
+
+    pub fn connect_timeout(mut self, connect_timeout: impl Into<Option<Duration>>) -> Self {
+        self.connect_timeout = connect_timeout.into();
         self
     }
 }
@@ -95,6 +103,7 @@ pub struct ReqwestClient {
     idle_connection_timeout: Duration,
     max_idle_connections_per_host: Option<usize>,
     tcp_keep_alive_time: Option<Duration>,
+    connect_timeout: Option<Duration>,
 }
 
 impl ReqwestClient {
@@ -102,6 +111,7 @@ impl ReqwestClient {
         let idle_connection_timeout = cfg.idle_connection_timeout;
         let max_idle_connections_per_host = cfg.max_idle_connections_per_host;
         let tcp_keep_alive_time = cfg.tcp_keep_alive_time;
+        let connect_timeout = cfg.connect_timeout;
 
         let inner = Self::new_client(cfg)?;
 
@@ -111,6 +121,7 @@ impl ReqwestClient {
             idle_connection_timeout,
             max_idle_connections_per_host,
             tcp_keep_alive_time,
+            connect_timeout,
         })
     }
 
@@ -120,6 +131,7 @@ impl ReqwestClient {
             idle_connection_timeout: self.idle_connection_timeout,
             max_idle_connections_per_host: self.max_idle_connections_per_host,
             tcp_keep_alive_time: self.tcp_keep_alive_time,
+            connect_timeout: self.connect_timeout,
         };
 
         let new_client = Self::new_client(cfg)?;
@@ -142,6 +154,10 @@ impl ReqwestClient {
             builder = builder
                 .tcp_keepalive_interval(None)
                 .tcp_keepalive_retries(None);
+        }
+
+        if let Some(connect_timeout) = cfg.connect_timeout {
+            builder = builder.connect_timeout(connect_timeout);
         }
 
         if let Some(max_idle) = cfg.max_idle_connections_per_host {
@@ -303,11 +319,12 @@ impl Drop for ReqwestClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_request_not_sent, Client, ClientConfig, ReqwestClient};
+    use super::{is_request_not_sent, Client, ClientConfig, ReqwestClient, UpdateTlsOptions};
     use crate::httpx::error::ErrorKind;
     use crate::httpx::request::Request;
     use bytes::Bytes;
     use std::net::SocketAddr;
+    use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
@@ -326,6 +343,49 @@ mod tests {
         });
 
         (addr, server)
+    }
+
+    /// Accepts connections and never answers, so a TLS handshake stalls.
+    async fn spawn_silent_server() -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut held = vec![];
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        (addr, server)
+    }
+
+    #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
+    #[tokio::test]
+    async fn a_stalled_tls_handshake_hits_the_connect_timeout_before_and_after_a_tls_update() {
+        let (addr, server) = spawn_silent_server().await;
+        let connect_timeout = Duration::from_millis(200);
+        let client =
+            ReqwestClient::new(ClientConfig::new().connect_timeout(connect_timeout)).unwrap();
+
+        for update_tls in [false, true] {
+            if update_tls {
+                client.update_tls(UpdateTlsOptions::new()).unwrap();
+            }
+            let start = std::time::Instant::now();
+            let err = tokio::time::timeout(
+                Duration::from_secs(10),
+                client.execute(Request::new(http::Method::GET, format!("https://{addr}/"))),
+            )
+            .await
+            .expect("the handshake was not bounded by the connect timeout")
+            .unwrap_err();
+
+            assert!(err.is_connect_error(), "{err}");
+            assert!(start.elapsed() >= connect_timeout);
+        }
+
+        server.abort();
     }
 
     #[tokio::test]
