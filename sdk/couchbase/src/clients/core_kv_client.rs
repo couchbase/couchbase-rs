@@ -25,6 +25,7 @@ use crate::results::kv_binary_results::CounterResult;
 use crate::results::kv_results::*;
 use crate::subdoc::lookup_in_specs::LookupInSpec;
 use crate::subdoc::mutate_in_specs::MutateInSpec;
+use couchbase_core::stats::RequestTimings;
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -70,13 +71,14 @@ impl CoreKvClient {
         value: &[u8],
         flags: u32,
         options: UpsertOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.upsert(id, value, flags, options).await
+                client.upsert(id, value, flags, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.upsert(id, value, flags, options).await
+                client.upsert(id, value, flags, options, timings).await
             }
         }
     }
@@ -87,13 +89,14 @@ impl CoreKvClient {
         value: &[u8],
         flags: u32,
         options: InsertOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.insert(id, value, flags, options).await
+                client.insert(id, value, flags, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.insert(id, value, flags, options).await
+                client.insert(id, value, flags, options, timings).await
             }
         }
     }
@@ -104,35 +107,46 @@ impl CoreKvClient {
         value: &[u8],
         flags: u32,
         options: ReplaceOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.replace(id, value, flags, options).await
+                client.replace(id, value, flags, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.replace(id, value, flags, options).await
+                client.replace(id, value, flags, options, timings).await
             }
         }
     }
 
-    pub async fn remove(&self, id: &str, options: RemoveOptions) -> error::Result<MutationResult> {
+    pub async fn remove(
+        &self,
+        id: &str,
+        options: RemoveOptions,
+        timings: Option<&RequestTimings>,
+    ) -> error::Result<MutationResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.remove(id, options).await
+                client.remove(id, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.remove(id, options).await
+                client.remove(id, options, timings).await
             }
         }
     }
 
-    pub async fn get(&self, id: &str, options: GetOptions) -> error::Result<GetResult> {
+    pub async fn get(
+        &self,
+        id: &str,
+        options: GetOptions,
+        timings: Option<&RequestTimings>,
+    ) -> error::Result<GetResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.get(id, options).await
+                client.get(id, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.get(id, options).await
+                client.get(id, options, timings).await
             }
         }
     }
@@ -142,24 +156,30 @@ impl CoreKvClient {
         id: &str,
         strategy: GetReplicaStrategy,
         options: GetReplicaOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<GetReplicaResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.get_replica(id, strategy, options).await
+                client.get_replica(id, strategy, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.get_replica(id, strategy, options).await
+                client.get_replica(id, strategy, options, timings).await
             }
         }
     }
 
-    pub async fn exists(&self, id: &str, options: ExistsOptions) -> error::Result<ExistsResult> {
+    pub async fn exists(
+        &self,
+        id: &str,
+        options: ExistsOptions,
+        timings: Option<&RequestTimings>,
+    ) -> error::Result<ExistsResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.exists(id, options).await
+                client.exists(id, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.exists(id, options).await
+                client.exists(id, options, timings).await
             }
         }
     }
@@ -169,13 +189,14 @@ impl CoreKvClient {
         id: &str,
         expiry: Duration,
         options: GetAndTouchOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<GetResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.get_and_touch(id, expiry, options).await
+                client.get_and_touch(id, expiry, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.get_and_touch(id, expiry, options).await
+                client.get_and_touch(id, expiry, options, timings).await
             }
         }
     }
@@ -185,24 +206,31 @@ impl CoreKvClient {
         id: &str,
         lock_time: Duration,
         options: GetAndLockOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<GetResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.get_and_lock(id, lock_time, options).await
+                client.get_and_lock(id, lock_time, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.get_and_lock(id, lock_time, options).await
+                client.get_and_lock(id, lock_time, options, timings).await
             }
         }
     }
 
-    pub async fn unlock(&self, id: &str, cas: u64, options: UnlockOptions) -> error::Result<()> {
+    pub async fn unlock(
+        &self,
+        id: &str,
+        cas: u64,
+        options: UnlockOptions,
+        timings: Option<&RequestTimings>,
+    ) -> error::Result<()> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.unlock(id, cas, options).await
+                client.unlock(id, cas, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.unlock(id, cas, options).await
+                client.unlock(id, cas, options, timings).await
             }
         }
     }
@@ -212,13 +240,14 @@ impl CoreKvClient {
         id: &str,
         expiry: Duration,
         options: TouchOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<TouchResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.touch(id, expiry, options).await
+                client.touch(id, expiry, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.touch(id, expiry, options).await
+                client.touch(id, expiry, options, timings).await
             }
         }
     }
@@ -228,13 +257,14 @@ impl CoreKvClient {
         id: &str,
         value: &[u8],
         options: AppendOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.append(id, value, options).await
+                client.append(id, value, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.append(id, value, options).await
+                client.append(id, value, options, timings).await
             }
         }
     }
@@ -244,13 +274,14 @@ impl CoreKvClient {
         id: &str,
         value: &[u8],
         options: PrependOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.prepend(id, value, options).await
+                client.prepend(id, value, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.prepend(id, value, options).await
+                client.prepend(id, value, options, timings).await
             }
         }
     }
@@ -259,13 +290,14 @@ impl CoreKvClient {
         &self,
         id: &str,
         options: IncrementOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<CounterResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.increment(id, options).await
+                client.increment(id, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.increment(id, options).await
+                client.increment(id, options, timings).await
             }
         }
     }
@@ -274,13 +306,14 @@ impl CoreKvClient {
         &self,
         id: &str,
         options: DecrementOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<CounterResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.decrement(id, options).await
+                client.decrement(id, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.decrement(id, options).await
+                client.decrement(id, options, timings).await
             }
         }
     }
@@ -290,13 +323,14 @@ impl CoreKvClient {
         id: &str,
         specs: &[LookupInSpec],
         options: LookupInOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<LookupInResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.lookup_in(id, specs, options).await
+                client.lookup_in(id, specs, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.lookup_in(id, specs, options).await
+                client.lookup_in(id, specs, options, timings).await
             }
         }
     }
@@ -306,13 +340,14 @@ impl CoreKvClient {
         id: &str,
         specs: &[MutateInSpec],
         options: MutateInOptions,
+        timings: Option<&RequestTimings>,
     ) -> error::Result<MutateInResult> {
         match &self.backend {
             CoreKvClientBackend::CouchbaseCoreKvClientBackend(client) => {
-                client.mutate_in(id, specs, options).await
+                client.mutate_in(id, specs, options, timings).await
             }
             CoreKvClientBackend::Couchbase2CoreKvClientBackend(client) => {
-                client.mutate_in(id, specs, options).await
+                client.mutate_in(id, specs, options, timings).await
             }
         }
     }
@@ -338,6 +373,7 @@ impl Couchbase2CoreKvClient {
         _value: &[u8],
         _flags: u32,
         _options: impl Into<Option<UpsertOptions>>,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         unimplemented!()
     }
@@ -348,6 +384,7 @@ impl Couchbase2CoreKvClient {
         _value: &[u8],
         _flags: u32,
         _options: InsertOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         unimplemented!()
     }
@@ -358,6 +395,7 @@ impl Couchbase2CoreKvClient {
         _value: &[u8],
         _flags: u32,
         _options: ReplaceOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         unimplemented!()
     }
@@ -366,11 +404,17 @@ impl Couchbase2CoreKvClient {
         &self,
         _id: &str,
         _options: RemoveOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         unimplemented!()
     }
 
-    pub async fn get(&self, _id: &str, _options: GetOptions) -> error::Result<GetResult> {
+    pub async fn get(
+        &self,
+        _id: &str,
+        _options: GetOptions,
+        _timings: Option<&RequestTimings>,
+    ) -> error::Result<GetResult> {
         unimplemented!()
     }
 
@@ -379,11 +423,17 @@ impl Couchbase2CoreKvClient {
         _id: &str,
         _strategy: GetReplicaStrategy,
         _options: GetReplicaOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<GetReplicaResult> {
         unimplemented!()
     }
 
-    pub async fn exists(&self, _id: &str, _options: ExistsOptions) -> error::Result<ExistsResult> {
+    pub async fn exists(
+        &self,
+        _id: &str,
+        _options: ExistsOptions,
+        _timings: Option<&RequestTimings>,
+    ) -> error::Result<ExistsResult> {
         unimplemented!()
     }
 
@@ -392,6 +442,7 @@ impl Couchbase2CoreKvClient {
         _id: &str,
         _expiry: Duration,
         _options: GetAndTouchOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<GetResult> {
         unimplemented!()
     }
@@ -401,11 +452,18 @@ impl Couchbase2CoreKvClient {
         _id: &str,
         _lock_time: Duration,
         _options: GetAndLockOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<GetResult> {
         unimplemented!()
     }
 
-    pub async fn unlock(&self, _id: &str, _cas: u64, _options: UnlockOptions) -> error::Result<()> {
+    pub async fn unlock(
+        &self,
+        _id: &str,
+        _cas: u64,
+        _options: UnlockOptions,
+        _timings: Option<&RequestTimings>,
+    ) -> error::Result<()> {
         unimplemented!()
     }
 
@@ -414,6 +472,7 @@ impl Couchbase2CoreKvClient {
         _id: &str,
         _expiry: Duration,
         _options: TouchOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<TouchResult> {
         unimplemented!()
     }
@@ -423,6 +482,7 @@ impl Couchbase2CoreKvClient {
         _id: &str,
         _value: &[u8],
         _options: AppendOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         unimplemented!()
     }
@@ -432,6 +492,7 @@ impl Couchbase2CoreKvClient {
         _id: &str,
         _value: &[u8],
         _options: PrependOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<MutationResult> {
         unimplemented!()
     }
@@ -440,6 +501,7 @@ impl Couchbase2CoreKvClient {
         &self,
         _id: &str,
         _options: IncrementOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<CounterResult> {
         unimplemented!()
     }
@@ -448,6 +510,7 @@ impl Couchbase2CoreKvClient {
         &self,
         _id: &str,
         _options: DecrementOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<CounterResult> {
         unimplemented!()
     }
@@ -457,6 +520,7 @@ impl Couchbase2CoreKvClient {
         _id: &str,
         _specs: &[LookupInSpec],
         _options: LookupInOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<LookupInResult> {
         unimplemented!()
     }
@@ -466,6 +530,7 @@ impl Couchbase2CoreKvClient {
         _id: &str,
         _specs: &[MutateInSpec],
         _options: MutateInOptions,
+        _timings: Option<&RequestTimings>,
     ) -> error::Result<MutateInResult> {
         unimplemented!()
     }

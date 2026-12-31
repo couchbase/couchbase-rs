@@ -22,6 +22,7 @@ use crate::memdx::datatype::DataTypeFlag;
 use crate::memdx::durability_level::DurabilityLevel;
 use crate::memdx::subdoc::{LookupInOp, MutateInOp, SubdocDocFlag};
 use crate::retry::{RetryStrategy, DEFAULT_RETRY_STRATEGY};
+use crate::stats::RequestTimings;
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -30,6 +31,7 @@ pub struct GetOptions<'a> {
     pub scope_name: &'a str,
     pub collection_name: &'a str,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> GetOptions<'a> {
@@ -39,11 +41,17 @@ impl<'a> GetOptions<'a> {
             scope_name,
             collection_name,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
     pub fn retry_strategy(mut self, retry_strategy: Arc<dyn RetryStrategy>) -> Self {
         self.retry_strategy = retry_strategy;
+        self
+    }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
         self
     }
 }
@@ -62,6 +70,7 @@ pub struct GetReplicaOptions<'a> {
     pub collection_name: &'a str,
     pub strategy: GetReplicaStrategy,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> GetReplicaOptions<'a> {
@@ -77,11 +86,17 @@ impl<'a> GetReplicaOptions<'a> {
             collection_name,
             strategy,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
     pub fn retry_strategy(mut self, retry_strategy: Arc<dyn RetryStrategy>) -> Self {
         self.retry_strategy = retry_strategy;
+        self
+    }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
         self
     }
 }
@@ -93,6 +108,7 @@ pub struct GetMetaOptions<'a> {
     pub scope_name: &'a str,
     pub collection_name: &'a str,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> GetMetaOptions<'a> {
@@ -102,11 +118,17 @@ impl<'a> GetMetaOptions<'a> {
             scope_name,
             collection_name,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
     pub fn retry_strategy(mut self, retry_strategy: Arc<dyn RetryStrategy>) -> Self {
         self.retry_strategy = retry_strategy;
+        self
+    }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
         self
     }
 }
@@ -125,6 +147,7 @@ pub struct UpsertOptions<'a> {
     pub cas: Option<u64>,
     pub durability_level: Option<DurabilityLevel>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> UpsertOptions<'a> {
@@ -146,6 +169,7 @@ impl<'a> UpsertOptions<'a> {
             cas: None,
             durability_level: None,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -186,6 +210,11 @@ impl<'a> UpsertOptions<'a> {
         self.retry_strategy = retry_strategy;
         self
     }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -197,6 +226,7 @@ pub struct DeleteOptions<'a> {
     pub cas: Option<u64>,
     pub durability_level: Option<DurabilityLevel>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> DeleteOptions<'a> {
@@ -208,6 +238,7 @@ impl<'a> DeleteOptions<'a> {
             cas: None,
             durability_level: None,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -228,6 +259,11 @@ impl<'a> DeleteOptions<'a> {
         self.retry_strategy = retry_strategy;
         self
     }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -239,6 +275,7 @@ pub struct GetAndLockOptions<'a> {
     pub lock_time: u32,
     pub collection_id: Option<u32>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> GetAndLockOptions<'a> {
@@ -255,6 +292,7 @@ impl<'a> GetAndLockOptions<'a> {
             lock_time,
             collection_id: None,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -267,6 +305,11 @@ impl<'a> GetAndLockOptions<'a> {
         self.retry_strategy = retry_strategy;
         self
     }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -277,6 +320,7 @@ pub struct GetAndTouchOptions<'a> {
     pub collection_name: &'a str,
     pub expiry: u32,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> GetAndTouchOptions<'a> {
@@ -287,11 +331,17 @@ impl<'a> GetAndTouchOptions<'a> {
             collection_name,
             expiry,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
     pub fn retry_strategy(mut self, retry_strategy: Arc<dyn RetryStrategy>) -> Self {
         self.retry_strategy = retry_strategy;
+        self
+    }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
         self
     }
 }
@@ -304,6 +354,7 @@ pub struct UnlockOptions<'a> {
     pub collection_name: &'a str,
     pub cas: u64,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> UnlockOptions<'a> {
@@ -314,11 +365,17 @@ impl<'a> UnlockOptions<'a> {
             collection_name,
             cas,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
     pub fn retry_strategy(mut self, retry_strategy: Arc<dyn RetryStrategy>) -> Self {
         self.retry_strategy = retry_strategy;
+        self
+    }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
         self
     }
 }
@@ -331,6 +388,7 @@ pub struct TouchOptions<'a> {
     pub collection_name: &'a str,
     pub expiry: u32,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> TouchOptions<'a> {
@@ -341,11 +399,17 @@ impl<'a> TouchOptions<'a> {
             collection_name,
             expiry,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
     pub fn retry_strategy(mut self, retry_strategy: Arc<dyn RetryStrategy>) -> Self {
         self.retry_strategy = retry_strategy;
+        self
+    }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
         self
     }
 }
@@ -362,6 +426,7 @@ pub struct AddOptions<'a> {
     pub expiry: Option<u32>,
     pub durability_level: Option<DurabilityLevel>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> AddOptions<'a> {
@@ -381,6 +446,7 @@ impl<'a> AddOptions<'a> {
             expiry: None,
             durability_level: None,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -411,6 +477,11 @@ impl<'a> AddOptions<'a> {
         self.retry_strategy = retry_strategy;
         self
     }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -427,6 +498,7 @@ pub struct ReplaceOptions<'a> {
     pub cas: Option<u64>,
     pub durability_level: Option<DurabilityLevel>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> ReplaceOptions<'a> {
@@ -448,6 +520,7 @@ impl<'a> ReplaceOptions<'a> {
             cas: None,
             durability_level: None,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -488,6 +561,11 @@ impl<'a> ReplaceOptions<'a> {
         self.retry_strategy = retry_strategy;
         self
     }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -500,6 +578,7 @@ pub struct AppendOptions<'a> {
     pub cas: Option<u64>,
     pub durability_level: Option<DurabilityLevel>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> AppendOptions<'a> {
@@ -517,6 +596,7 @@ impl<'a> AppendOptions<'a> {
             cas: None,
             durability_level: None,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -537,6 +617,11 @@ impl<'a> AppendOptions<'a> {
         self.retry_strategy = retry_strategy;
         self
     }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -549,6 +634,7 @@ pub struct PrependOptions<'a> {
     pub cas: Option<u64>,
     pub durability_level: Option<DurabilityLevel>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> PrependOptions<'a> {
@@ -566,6 +652,7 @@ impl<'a> PrependOptions<'a> {
             cas: None,
             durability_level: None,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -586,6 +673,11 @@ impl<'a> PrependOptions<'a> {
         self.retry_strategy = retry_strategy;
         self
     }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -599,6 +691,7 @@ pub struct IncrementOptions<'a> {
     pub expiry: Option<u32>,
     pub durability_level: Option<DurabilityLevel>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> IncrementOptions<'a> {
@@ -612,6 +705,7 @@ impl<'a> IncrementOptions<'a> {
             expiry: None,
             durability_level: None,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -635,6 +729,11 @@ impl<'a> IncrementOptions<'a> {
 
     pub fn retry_strategy(mut self, retry_strategy: Arc<dyn RetryStrategy>) -> Self {
         self.retry_strategy = retry_strategy;
+        self
+    }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
         self
     }
 }
@@ -650,6 +749,7 @@ pub struct DecrementOptions<'a> {
     pub expiry: Option<u32>,
     pub durability_level: Option<DurabilityLevel>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> DecrementOptions<'a> {
@@ -663,6 +763,7 @@ impl<'a> DecrementOptions<'a> {
             expiry: None,
             durability_level: None,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -688,6 +789,11 @@ impl<'a> DecrementOptions<'a> {
         self.retry_strategy = retry_strategy;
         self
     }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -699,6 +805,7 @@ pub struct LookupInOptions<'a> {
     pub ops: &'a [LookupInOp<'a>],
     pub flags: SubdocDocFlag,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> LookupInOptions<'a> {
@@ -715,6 +822,7 @@ impl<'a> LookupInOptions<'a> {
             ops,
             flags: SubdocDocFlag::empty(),
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -725,6 +833,11 @@ impl<'a> LookupInOptions<'a> {
 
     pub fn retry_strategy(mut self, retry_strategy: Arc<dyn RetryStrategy>) -> Self {
         self.retry_strategy = retry_strategy;
+        self
+    }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
         self
     }
 }
@@ -742,6 +855,7 @@ pub struct MutateInOptions<'a> {
     pub cas: Option<u64>,
     pub durability_level: Option<DurabilityLevel>,
     pub retry_strategy: Arc<dyn RetryStrategy>,
+    pub request_timings: Option<&'a RequestTimings>,
 }
 
 impl<'a> MutateInOptions<'a> {
@@ -762,6 +876,7 @@ impl<'a> MutateInOptions<'a> {
             cas: None,
             durability_level: None,
             retry_strategy: DEFAULT_RETRY_STRATEGY.clone(),
+            request_timings: None,
         }
     }
 
@@ -795,6 +910,11 @@ impl<'a> MutateInOptions<'a> {
 
     pub fn retry_strategy(mut self, retry_strategy: Arc<dyn RetryStrategy>) -> Self {
         self.retry_strategy = retry_strategy;
+        self
+    }
+
+    pub fn request_timings(mut self, request_timings: Option<&'a RequestTimings>) -> Self {
+        self.request_timings = request_timings;
         self
     }
 }

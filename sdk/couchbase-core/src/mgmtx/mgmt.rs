@@ -229,6 +229,7 @@ impl<C: Client> Management<C> {
         None
     }
 
+    /// Counted as an attempt (e.g. polling for a change to take effect).
     pub async fn get_terse_cluster_config(
         &self,
         opts: &GetTerseClusterConfigOptions<'_>,
@@ -239,11 +240,13 @@ impl<C: Client> Management<C> {
                     "pools/default/nodeServices".to_string(),
                     "get_terse_cluster_config",
                     opts.on_behalf_of_info,
+                    false,
                 )
                 .await?,
         )
     }
 
+    /// Config housekeeping: not counted as an attempt.
     pub async fn get_terse_cluster_config_bytes(
         &self,
         opts: &GetTerseClusterConfigOptions<'_>,
@@ -252,6 +255,7 @@ impl<C: Client> Management<C> {
             "pools/default/nodeServices".to_string(),
             "get_terse_cluster_config",
             opts.on_behalf_of_info,
+            true,
         )
         .await
     }
@@ -261,10 +265,11 @@ impl<C: Client> Management<C> {
         path: String,
         feature: &str,
         on_behalf_of_info: Option<&OnBehalfOfInfo>,
+        is_housekeeping: bool,
     ) -> error::Result<Bytes> {
         let method = Method::GET;
-        let resp = self
-            .execute(
+        let req = self
+            .new_request(
                 method.clone(),
                 &path,
                 "",
@@ -272,7 +277,12 @@ impl<C: Client> Management<C> {
                 None,
                 None,
             )
-            .await?;
+            .housekeeping(is_housekeeping);
+        let resp = self
+            .http_client
+            .execute(req)
+            .await
+            .map_err(error::Error::from)?;
 
         if resp.status() != 200 {
             return Err(Self::decode_common_error(method, path, feature, resp).await);
@@ -308,6 +318,7 @@ impl<C: Client> Management<C> {
         parse_response_json(resp).await
     }
 
+    /// Counted as an attempt (e.g. polling for a change to take effect).
     pub async fn get_terse_bucket_config(
         &self,
         opts: &GetTerseBucketConfigOptions<'_>,
@@ -318,11 +329,13 @@ impl<C: Client> Management<C> {
                     format!("pools/default/b/{}", opts.bucket_name),
                     "get_terse_bucket_config",
                     opts.on_behalf_of_info,
+                    false,
                 )
                 .await?,
         )
     }
 
+    /// Config housekeeping: not counted as an attempt.
     pub async fn get_terse_bucket_config_bytes(
         &self,
         opts: &GetTerseBucketConfigOptions<'_>,
@@ -331,6 +344,7 @@ impl<C: Client> Management<C> {
             format!("pools/default/b/{}", opts.bucket_name),
             "get_terse_bucket_config",
             opts.on_behalf_of_info,
+            true,
         )
         .await
     }
@@ -534,4 +548,54 @@ where
 {
     let secs: u64 = Deserialize::deserialize(deserializer)?;
     Ok(Duration::from_secs(secs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::httpx::client::{ClientConfig, ReqwestClient};
+    use crate::httpx::request::BasicAuth;
+    use crate::logging::http::tests::serve_once;
+    use crate::stats::{StatsCollector, StatsService};
+
+    const CONFIG: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+
+    async fn management(stats: &Arc<StatsCollector>) -> Management<ReqwestClient> {
+        let addr = serve_once(CONFIG).await;
+        Management {
+            http_client: Arc::new(
+                ReqwestClient::new(ClientConfig::new().stats(stats.clone())).unwrap(),
+            ),
+            user_agent: "test".to_string(),
+            endpoint: format!("http://{addr}"),
+            canonical_endpoint: format!("http://{addr}"),
+            auth: Auth::BasicAuth(BasicAuth::new("user", "pass")),
+            tracing: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn config_fetches_are_housekeeping() {
+        let stats = Arc::new(StatsCollector::new(true));
+        let attempts = || stats.rotate().service(StatsService::Management).attempts;
+        let cluster = GetTerseClusterConfigOptions {
+            on_behalf_of_info: None,
+        };
+        let bucket = GetTerseBucketConfigOptions {
+            on_behalf_of_info: None,
+            bucket_name: "default",
+        };
+
+        let mgmt = management(&stats).await;
+        mgmt.get_terse_cluster_config_bytes(&cluster).await.unwrap();
+        let mgmt = management(&stats).await;
+        mgmt.get_terse_bucket_config_bytes(&bucket).await.unwrap();
+        assert_eq!(attempts(), 0);
+
+        let _ = management(&stats)
+            .await
+            .get_terse_bucket_config(&bucket)
+            .await;
+        assert_eq!(attempts(), 1);
+    }
 }

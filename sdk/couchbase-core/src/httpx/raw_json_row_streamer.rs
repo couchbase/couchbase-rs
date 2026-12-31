@@ -72,6 +72,7 @@ impl RawJsonRowStreamer {
         loop {
             if !self.stream.more().await {
                 self.state = RowStreamState::End;
+                self.stream.read_to_end().await;
                 break;
             }
 
@@ -176,6 +177,7 @@ impl RawJsonRowStreamer {
                     Token::String(s) => s,
                     Token::Delim('}') => {
                         self.state = RowStreamState::End;
+                        self.stream.read_to_end().await;
 
                         let metadata = match serde_json::to_vec(&self.attribs).map_err(|e| {
                             Error::new_message_error(format!("failed to encode metadata: {e}"))
@@ -242,5 +244,52 @@ impl RawJsonRowStreamer {
         stream::unfold(self, |mut stream| async move {
             stream.next().await.map(|row| (row, stream))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use futures::StreamExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::Poll;
+
+    fn streamer(chunks: &[&'static [u8]]) -> (RawJsonRowStreamer, Arc<AtomicBool>) {
+        let ended = Arc::new(AtomicBool::new(false));
+        let end = ended.clone();
+        let chunks: Vec<_> = chunks.iter().map(|c| Ok(Bytes::from_static(c))).collect();
+        let body = stream::iter(chunks).chain(stream::poll_fn(move |_| {
+            end.store(true, Ordering::SeqCst);
+            Poll::Ready(None)
+        }));
+        (
+            RawJsonRowStreamer::new(Decoder::new(body), "results"),
+            ended,
+        )
+    }
+
+    #[tokio::test]
+    async fn reads_the_body_to_its_end_after_the_metadata() {
+        let (mut s, ended) = streamer(&[b"{\"results\":[1,2],", b"\"status\":\"success\"}", b"\n"]);
+        s.read_prelude().await.unwrap();
+        assert!(matches!(s.next().await, Some(Ok(RawJsonRowItem::Row(_)))));
+        assert!(matches!(s.next().await, Some(Ok(RawJsonRowItem::Row(_)))));
+        assert!(!ended.load(Ordering::SeqCst));
+        assert!(matches!(
+            s.next().await,
+            Some(Ok(RawJsonRowItem::Metadata(_)))
+        ));
+        assert!(ended.load(Ordering::SeqCst));
+        assert!(s.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reads_the_body_to_its_end_when_there_are_no_rows() {
+        let (mut s, ended) = streamer(&[b"{\"status\":\"fatal\"}", b"\n"]);
+        s.read_prelude().await.unwrap();
+        assert!(ended.load(Ordering::SeqCst));
+        assert!(!s.has_more_rows().await);
     }
 }

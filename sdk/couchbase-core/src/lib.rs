@@ -79,6 +79,7 @@ pub mod searchcomponent;
 pub mod searchx;
 pub(crate) mod secret;
 pub mod service_type;
+pub mod stats;
 #[cfg(test)]
 mod test_support;
 mod tls_config;

@@ -21,6 +21,7 @@ use crate::logging::outcome::{
     for_each_in_chain, CompactDuration, ConnectFailureCategory, ConnectStage, ErrorChain,
 };
 use crate::service_type::ServiceType;
+use crate::stats::{ConnectionEvent, StatsCollector, StatsService};
 use std::error::Error as StdError;
 use std::fmt::{self, Display, Formatter};
 use std::io;
@@ -206,9 +207,21 @@ impl Display for HttpDisconnected<'_> {
     }
 }
 
+impl HttpConnectionFailure {
+    pub(crate) fn stats_event(self) -> ConnectionEvent {
+        match self {
+            HttpConnectionFailure::ConnectFailed { category, .. } => {
+                ConnectionEvent::ConnectFailed(category)
+            }
+            HttpConnectionFailure::UnexpectedDisconnect => ConnectionEvent::UnexpectedDisconnect,
+        }
+    }
+}
+
 /// reqwest doesn't say whether a request used a pooled connection, so an idle connection closed
 /// just as a request is written on it is logged as an unexpected disconnect.
 pub(crate) fn report_request_error(
+    stats: Option<&StatsCollector>,
     service: Option<&ServiceType>,
     remote_addr: Option<SocketAddr>,
     elapsed: Option<Duration>,
@@ -217,6 +230,12 @@ pub(crate) fn report_request_error(
     let Some(failure) = classify(err) else {
         return;
     };
+    if let (Some(stats), Some(service)) = (
+        stats,
+        service.and_then(|s| StatsService::from_service_type(s.clone())),
+    ) {
+        stats.record_connection_event(service, failure.stats_event());
+    }
     // Errors reading a body have no URL.
     let endpoint = match err
         .url()
@@ -453,7 +472,7 @@ pub(crate) mod tests {
                 .unwrap_err()
         });
         assert_eq!(classify(&err), None, "{err:?}");
-        let ((), lines) = capture_logs(|| report_request_error(None, None, None, &err));
+        let ((), lines) = capture_logs(|| report_request_error(None, None, None, None, &err));
         assert!(at_level(&lines, "WARN").is_empty(), "{lines:?}");
     }
 

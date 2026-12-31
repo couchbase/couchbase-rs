@@ -35,6 +35,7 @@ use crate::searchx::queries::Query;
 use crate::searchx::query_options::QueryOptions;
 use crate::searchx::search_json::{DocumentAnalysisJson, IndexedDocumentsJson};
 use crate::searchx::search_respreader::SearchRespReader;
+use crate::stats::{request_scope, StatsService};
 use crate::tracingcomponent::{
     BeginDispatchFields, EndDispatchFields, TracingComponent, SERVICE_VALUE_SEARCH,
     SPAN_ATTRIB_DB_SYSTEM_VALUE, SPAN_ATTRIB_OTEL_KIND_CLIENT_VALUE,
@@ -150,7 +151,8 @@ impl<C: Client> Search<C> {
 
         let on_behalf_of = opts.on_behalf_of.clone();
 
-        let body = serde_json::to_vec(&opts).map_err(|e| {
+        let body = request_scope::time_encode(StatsService::Search, || serde_json::to_vec(&opts))
+            .map_err(|e| {
             error::Error::new_encoding_error(format!("could not serialize query options: {e}"))
         })?;
 
@@ -184,9 +186,11 @@ impl<C: Client> Search<C> {
     pub async fn upsert_index(&self, opts: &UpsertIndexOptions<'_>) -> error::Result<()> {
         let req_uri = Self::get_uri(&opts.index.name, opts.bucket_name, opts.scope_name)?;
 
-        let body = serde_json::to_vec(&opts.index).map_err(|e| {
-            error::Error::new_encoding_error(format!("could not serialize index: {e}"))
-        })?;
+        let body =
+            request_scope::time_encode(StatsService::Search, || serde_json::to_vec(&opts.index))
+                .map_err(|e| {
+                    error::Error::new_encoding_error(format!("could not serialize index: {e}"))
+                })?;
 
         let mut headers = HashMap::new();
         headers.insert("cache-control", "no-cache");

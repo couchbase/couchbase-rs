@@ -42,6 +42,7 @@ use crate::memdx::op_bootstrap::BootstrapOptions;
 use crate::memdx::packet::ResponsePacket;
 use crate::memdx::request::{GetErrorMapRequest, HelloRequest, SelectBucketRequest};
 use crate::service_type::ServiceType;
+use crate::stats::StatsCollector;
 use crate::tls_config::TlsConfig;
 use crate::tracingcomponent::TracingComponent;
 use crate::util::hostname_from_addr_str;
@@ -104,6 +105,7 @@ pub(crate) struct KvClientOptions {
     pub on_close_tx: Option<OnKvClientCloseHandler>,
     pub disable_decompression: bool,
     pub tracing: Arc<TracingComponent>,
+    pub stats: Arc<StatsCollector>,
     pub log_context: ConnectionLogContext,
 }
 
@@ -168,6 +170,7 @@ pub(crate) struct StdKvClient<D: Dispatcher> {
     pub(crate) reauth_lock: Arc<tokio::sync::Mutex<()>>,
 
     pub(crate) tracing: Arc<TracingComponent>,
+    pub(crate) stats: Arc<StatsCollector>,
 }
 
 impl<D> StdKvClient<D>
@@ -331,6 +334,7 @@ where
             }),
             disable_decompression: opts.disable_decompression,
             id: connection_id.clone(),
+            stats: opts.stats.clone(),
         };
 
         let attempt_start = Instant::now();
@@ -397,6 +401,7 @@ where
         let log_remote = address.clone();
         let log_bucket = opts.selected_bucket.clone();
         let log_connection_id = connection_id.clone();
+        let close_stats = opts.stats.clone();
         let close_handle = tokio::spawn(async move {
             let read_loop_closed = on_read_close_rx.await.ok();
 
@@ -435,7 +440,7 @@ where
                     reason: &closed_event.reason,
                     next: log_context.next_after_disconnect(),
                 }
-                .log();
+                .log_and_count(&close_stats);
             }
 
             if let Some(on_close) = on_close {
@@ -485,6 +490,7 @@ where
             last_activity_timestamp_micros: AtomicI64::new(Utc::now().timestamp_micros()),
             client_close_handle: close_handle,
             tracing: opts.tracing,
+            stats: opts.stats,
         };
 
         let bootstrapped = if should_bootstrap {
@@ -785,6 +791,7 @@ pub(crate) mod tests {
             on_close_tx: Some(on_close_tx),
             disable_decompression: false,
             tracing: Default::default(),
+            stats: Default::default(),
             log_context: Default::default(),
         }
     }
@@ -1236,5 +1243,349 @@ pub(crate) mod tests {
         assert!(failure.local_addr.is_none());
         assert!(failure.connection_id.is_none());
         assert!(failure.timings.tcp.is_none());
+    }
+
+    const SERVER_DURATION_FRAME: [u8; 3] = [0x02, 0x00, 0x64];
+
+    pub(crate) fn fake_server_duration() -> Duration {
+        memdx::extframe::decode_server_duration_ext_frame(&SERVER_DURATION_FRAME[1..]).unwrap()
+    }
+
+    const SNAPPY_VALUE_LEN: usize = 256 * 1024;
+
+    fn snappy_value() -> Vec<u8> {
+        let raw: Vec<u8> = (0..SNAPPY_VALUE_LEN).map(|i| (i % 251) as u8).collect();
+        snap::raw::Encoder::new().compress_vec(&raw).unwrap()
+    }
+
+    /// GET and GET_META responses carry a server duration frame. GET `snappy` returns a
+    /// compressed value, `missing` KEY_ENOENT, and `hold` notifies `hold_received` and waits on
+    /// `hold_release` before answering.
+    pub(crate) struct FakeMemcached {
+        pub port: u16,
+        pub hold_received: Arc<tokio::sync::Notify>,
+        pub hold_release: Arc<tokio::sync::Notify>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl FakeMemcached {
+        pub(crate) async fn start() -> Self {
+            Self::start_on(TcpListener::bind("127.0.0.1:0").await.unwrap())
+        }
+
+        pub(crate) fn start_on(listener: TcpListener) -> Self {
+            let port = listener.local_addr().unwrap().port();
+            let hold_received = Arc::new(tokio::sync::Notify::new());
+            let hold_release = Arc::new(tokio::sync::Notify::new());
+            let (received, release) = (hold_received.clone(), hold_release.clone());
+            let task = tokio::spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    tokio::spawn(Self::serve(socket, received.clone(), release.clone()));
+                }
+            });
+            Self {
+                port,
+                hold_received,
+                hold_release,
+                task,
+            }
+        }
+
+        async fn serve(
+            mut socket: tokio::net::TcpStream,
+            received: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        ) {
+            use tokio::io::AsyncWriteExt;
+            loop {
+                let mut header = [0u8; 24];
+                if socket.read_exact(&mut header).await.is_err() {
+                    return;
+                }
+                let op_code = header[1];
+                let key_len = u16::from_be_bytes([header[2], header[3]]) as usize;
+                let extras_len = header[4] as usize;
+                let body_len = u32::from_be_bytes(header[8..12].try_into().unwrap()) as usize;
+                let mut body = vec![0u8; body_len];
+                if socket.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let key = &body[extras_len..extras_len + key_len];
+                let frame = SERVER_DURATION_FRAME.to_vec();
+
+                let (status, framing, extras, value): (u16, Vec<u8>, Vec<u8>, Vec<u8>) =
+                    match op_code {
+                        // HELLO
+                        0x1f => (0x00, vec![], vec![], vec![]),
+                        // GET
+                        0x00 => {
+                            if key == b"hold" {
+                                received.notify_one();
+                                release.notified().await;
+                            }
+                            if key == b"missing" {
+                                (0x01, frame, vec![], vec![])
+                            } else if key == b"snappy" {
+                                (0x00, frame, vec![0; 4], snappy_value())
+                            } else {
+                                (0x00, frame, vec![0; 4], b"v".to_vec())
+                            }
+                        }
+                        // GET_REPLICA: as a plain GET.
+                        0x83 => (0x00, frame, vec![0; 4], b"v".to_vec()),
+                        // SET: CAS only (no mutation tokens).
+                        0x01 => (0x00, vec![], vec![], vec![]),
+                        // GET_META: deleted, flags, expiry, seqno, datatype.
+                        0xa0 => (0x00, frame, vec![0; 21], vec![]),
+                        // GET_CLUSTER_CONFIG
+                        0xb5 => (0x00, vec![], vec![], b"{}".to_vec()),
+                        // GET_COLLECTION_ID: manifest uid, collection ID.
+                        0xbb => (
+                            0x00,
+                            vec![],
+                            [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 8].to_vec(),
+                            vec![],
+                        ),
+                        _ => return,
+                    };
+
+                let mut response = if framing.is_empty() {
+                    vec![0x81, op_code, 0, 0]
+                } else {
+                    vec![0x18, op_code, framing.len() as u8, 0]
+                };
+                let datatype = if op_code == 0x00 && key == b"snappy" {
+                    0x02
+                } else {
+                    0
+                };
+                response.extend_from_slice(&[extras.len() as u8, datatype]);
+                response.extend_from_slice(&status.to_be_bytes());
+                let total = (framing.len() + extras.len() + value.len()) as u32;
+                response.extend_from_slice(&total.to_be_bytes());
+                response.extend_from_slice(&header[12..16]);
+                response.extend_from_slice(&1u64.to_be_bytes());
+                response.extend_from_slice(&framing);
+                response.extend_from_slice(&extras);
+                response.extend_from_slice(&value);
+                if socket.write_all(&response).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    impl Drop for FakeMemcached {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    mod stats {
+        use super::*;
+        use crate::kvclient_ops::KvClientOps;
+        use crate::memdx::request::{
+            GetClusterConfigRequest, GetCollectionIdRequest, GetMetaRequest, GetRequest,
+            ReplaceRequest,
+        };
+        use crate::stats::{request_scope, Phase, RequestTimings, StatsService};
+
+        async fn connect() -> (
+            FakeMemcached,
+            Arc<StatsCollector>,
+            StdKvClient<Client>,
+            mpsc::Receiver<KvClientClosed>,
+        ) {
+            let server = FakeMemcached::start().await;
+            let stats = Arc::new(StatsCollector::new(true));
+            let (tx, rx) = mpsc::channel(1);
+            let mut opts = options(server.port, tx);
+            opts.bootstrap_options.user_agent = "test".to_string();
+            opts.stats = stats.clone();
+            let client = StdKvClient::<Client>::new(opts).await.unwrap();
+            (server, stats, client, rx)
+        }
+
+        fn get(key: &[u8]) -> GetRequest<'_> {
+            GetRequest::new(0, key, 0)
+        }
+
+        #[tokio::test]
+        async fn a_kv_operation_is_one_attempt_with_its_server_duration() {
+            let (_server, stats, client, _rx) = connect().await;
+            let resp = client.get(get(b"key"), None).await.unwrap();
+            assert_eq!(resp.server_duration, Some(fake_server_duration()));
+            client
+                .get_meta(GetMetaRequest::new(0, b"key", 0), None)
+                .await
+                .unwrap();
+            let err = client.get(get(b"missing"), None).await.unwrap_err();
+            assert!(err.is_server_error_kind(memdx::error::ServerErrorKind::KeyNotFound));
+
+            let kv = stats.rotate().service(StatsService::Kv).clone();
+            assert_eq!(kv.attempts, 3);
+            assert_eq!(kv.latency.count(), 3);
+            assert_eq!(kv.server_latency.count(), 3);
+            let srv_max = kv.server_latency.max().map(|m| m.value);
+            assert_eq!(srv_max, Some(fake_server_duration()));
+            // Errors are counted per operation, not per attempt.
+            assert!(kv.errors.is_empty());
+        }
+
+        #[tokio::test]
+        async fn bootstrap_and_housekeeping_record_nothing() {
+            // HELLO is sent as the client bootstraps.
+            let (_server, stats, client, _rx) = connect().await;
+            client
+                .get_cluster_config(GetClusterConfigRequest::new())
+                .await
+                .unwrap();
+            client
+                .get_collection_id(GetCollectionIdRequest::new("_default", "_default"))
+                .await
+                .unwrap();
+
+            let snap = stats.rotate();
+            assert_eq!(snap.service(StatsService::Kv).attempts, 0);
+            assert_eq!(snap.net.in_flight_peak, 0);
+        }
+
+        #[tokio::test]
+        async fn a_dropped_operation_is_one_attempt_with_its_latency_so_far() {
+            let (server, stats, client, _rx) = connect().await;
+            let timings = RequestTimings::new();
+            let timeout = Duration::from_millis(50);
+            let started = std::time::Instant::now();
+            let result =
+                tokio::time::timeout(timeout, client.get(get(b"hold"), Some(&timings))).await;
+            let elapsed = started.elapsed();
+            assert!(result.is_err(), "the server holds the response");
+            server.hold_release.notify_one();
+
+            let snap = stats.rotate();
+            let kv = snap.service(StatsService::Kv);
+            assert_eq!(kv.attempts, 1);
+            assert_eq!(kv.server_latency.count(), 0);
+            let latency = kv.latency.max().unwrap().value;
+            // The attempt starts a little after the timeout does.
+            assert!(latency >= timeout / 2 && latency <= elapsed, "{latency:?}");
+
+            assert!(timings.get(Phase::Out) > Duration::ZERO, "{timings:?}");
+            assert!(timings.get(Phase::Net) >= timeout / 2, "{timings:?}");
+            assert!(!timings.srv_reported());
+            assert_eq!(timings.get(Phase::Wake), Duration::ZERO);
+        }
+
+        #[tokio::test]
+        async fn an_operation_that_was_never_sent_is_not_an_attempt() {
+            let (_server, stats, client, mut rx) = connect().await;
+            let invalid = ReplaceRequest::new(0, b"key", 0, 0, b"v", 0)
+                .expiry(10)
+                .preserve_expiry(true);
+            let err = client.replace(invalid, None).await.unwrap_err();
+            let fails_to_encode =
+                matches!(err.kind(), memdx::error::ErrorKind::InvalidArgument { .. });
+            assert!(fails_to_encode, "{err:?}");
+
+            client.close(CloseReason::Shutdown).await.unwrap();
+            rx.recv().await.unwrap();
+            let err = client.get(get(b"key"), None).await.unwrap_err();
+            assert!(err.is_dispatch_error(), "{err:?}");
+
+            let kv = stats.rotate().service(StatsService::Kv).clone();
+            assert_eq!(kv.attempts, 0);
+            assert_eq!(kv.connections.closed, 1);
+            assert_eq!(kv.connections.unexpected_disconnects, 0);
+        }
+
+        #[tokio::test]
+        async fn a_timed_operation_adds_its_wire_phases() {
+            let (server, stats, client, _rx) = connect().await;
+            let timings = RequestTimings::new();
+            let held = Duration::from_millis(50);
+            let op = client.get(get(b"hold"), Some(&timings));
+            let server_side = async {
+                server.hold_received.notified().await;
+                tokio::time::sleep(held).await;
+                server.hold_release.notify_one();
+            };
+            let (result, ()) = tokio::join!(op, server_side);
+            result.unwrap();
+
+            // The server held the response: that is network time to the SDK, less what the
+            // server reported.
+            assert_eq!(timings.get(Phase::Srv), fake_server_duration());
+            let net = timings.get(Phase::Net);
+            assert!(net >= held - fake_server_duration(), "{timings:?}");
+            let out = timings.get(Phase::Out);
+            assert!(out > Duration::ZERO && out < held, "{timings:?}");
+            assert!(timings.get(Phase::Wake) < held, "{timings:?}");
+            for phase in [Phase::Compress, Phase::Conn, Phase::Retry, Phase::Encode] {
+                assert_eq!(timings.get(phase), Duration::ZERO, "{phase:?}");
+            }
+
+            let snap = stats.rotate();
+            assert!(snap.net.write_buf_peak >= 24 + 4, "{:?}", snap.net);
+            assert_eq!(stats.rotate().net.write_buf_peak, 0);
+            // Recording the phases is left to whoever ends the request.
+            assert!(snap.service(StatsService::Kv).phases.is_empty());
+
+            let timings = RequestTimings::new();
+            let resp = client.get(get(b"snappy"), Some(&timings)).await.unwrap();
+            assert_eq!(resp.value.len(), SNAPPY_VALUE_LEN);
+            assert!(timings.get(Phase::Compress) > Duration::ZERO, "{timings:?}");
+        }
+
+        #[tokio::test]
+        async fn an_attempt_inside_a_request_is_in_flight_as_the_request() {
+            let (_server, stats, client, _rx) = connect().await;
+            client.get(get(b"key"), None).await.unwrap();
+            assert_eq!(stats.rotate().net.in_flight_peak, 1);
+
+            request_scope::scope(&stats, async {
+                client.get(get(b"key"), None).await.unwrap();
+            })
+            .await;
+            let snap = stats.rotate();
+            assert_eq!(snap.net.in_flight_peak, 1);
+            assert_eq!(snap.service(StatsService::Kv).attempts, 1);
+        }
+
+        #[tokio::test]
+        async fn an_unsampled_request_counts_its_attempt_but_times_nothing() {
+            let (_server, stats, client, _rx) = connect().await;
+            let timings = RequestTimings::unsampled_at(std::time::Instant::now());
+            client.get(get(b"snappy"), Some(&timings)).await.unwrap();
+            for phase in Phase::ALL {
+                assert_eq!(timings.get(phase), Duration::ZERO, "{phase:?}");
+            }
+            assert!(!timings.srv_reported());
+            stats.record_request_phases(StatsService::Kv, &timings, true);
+
+            let kv = stats.rotate().service(StatsService::Kv).clone();
+            assert_eq!(kv.attempts, 1);
+            assert_eq!(kv.latency.count(), 0);
+            assert!(kv.phases.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_server_close_counts_as_an_unexpected_disconnect() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                drop(socket);
+            });
+            let stats = Arc::new(StatsCollector::new(true));
+            let (tx, mut rx) = mpsc::channel(1);
+            let mut opts = options(port, tx);
+            opts.stats = stats.clone();
+            let _client = StdKvClient::<Client>::new(opts).await.unwrap();
+            rx.recv().await.unwrap();
+
+            let connections = stats.rotate().service(StatsService::Kv).connections.clone();
+            assert_eq!(connections.unexpected_disconnects, 1);
+            assert_eq!(connections.closed, 0);
+        }
     }
 }

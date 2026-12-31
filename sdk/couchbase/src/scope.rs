@@ -128,8 +128,9 @@ impl Scope {
             .query(statement, opts)
             .instrument(ctx.span().clone())
             .await;
+        let stream_errors = ctx.stream_errors();
         ctx.end_operation(result.as_ref().err());
-        result
+        result.map(|r| r.count_stream_errors(stream_errors))
     }
 
     /// Executes a Full-Text Search (FTS) query against a named index in this scope.
@@ -159,8 +160,9 @@ impl Scope {
             .search(index_name.into(), request, opts.into())
             .instrument(ctx.span().clone())
             .await;
+        let stream_errors = ctx.stream_errors();
         ctx.end_operation(result.as_ref().err());
-        result
+        result.map(|r| r.count_stream_errors(stream_errors))
     }
 
     /// Returns a [`SearchIndexManager`]

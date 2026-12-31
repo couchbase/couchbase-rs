@@ -227,8 +227,9 @@ impl Cluster {
             .query(statement, opts)
             .instrument(ctx.span().clone())
             .await;
+        let stream_errors = ctx.stream_errors();
         ctx.end_operation(result.as_ref().err());
-        result
+        result.map(|r| r.count_stream_errors(stream_errors))
     }
 
     /// Returns the entry point for Conversational Query: natural-language prompts answered

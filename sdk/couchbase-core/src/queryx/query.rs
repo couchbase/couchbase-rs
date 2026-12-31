@@ -29,6 +29,7 @@ use crate::queryx::query_options::{
 };
 use crate::queryx::query_respreader::QueryRespReader;
 use crate::retry::RetryStrategy;
+use crate::stats::{request_scope, StatsService};
 use crate::tracingcomponent::{
     BeginDispatchFields, EndDispatchFields, OperationId, TracingComponent,
 };
@@ -115,39 +116,40 @@ impl<C: Client> Query<C> {
 
         let on_behalf_of = opts.on_behalf_of.clone();
 
-        let mut serialized = serde_json::to_value(opts)
-            .map_err(|e| Error::new_encoding_error(format!("failed to encode options: {e}")))?;
+        let body = request_scope::time_encode(StatsService::Query, || -> error::Result<Bytes> {
+            let mut serialized = serde_json::to_value(opts)
+                .map_err(|e| Error::new_encoding_error(format!("failed to encode options: {e}")))?;
 
-        let mut obj = serialized.as_object_mut().unwrap();
-        let mut client_context_id_entry = obj.get("client_context_id");
-        if client_context_id_entry.is_none() {
-            obj.insert(
-                "client_context_id".to_string(),
-                Value::String(client_context_id.clone()),
-            );
-        }
-
-        if let Some(named_args) = &opts.named_args {
-            for (k, v) in named_args.iter() {
-                let key = if k.starts_with("$") {
-                    k.clone()
-                } else {
-                    format!("${k}")
-                };
-                obj.insert(key, v.clone());
+            let mut obj = serialized.as_object_mut().unwrap();
+            let mut client_context_id_entry = obj.get("client_context_id");
+            if client_context_id_entry.is_none() {
+                obj.insert(
+                    "client_context_id".to_string(),
+                    Value::String(client_context_id.clone()),
+                );
             }
-        }
 
-        if let Some(raw) = &opts.raw {
-            for (k, v) in raw.iter() {
-                obj.insert(k.to_string(), v.clone());
+            if let Some(named_args) = &opts.named_args {
+                for (k, v) in named_args.iter() {
+                    let key = if k.starts_with("$") {
+                        k.clone()
+                    } else {
+                        format!("${k}")
+                    };
+                    obj.insert(key, v.clone());
+                }
             }
-        }
 
-        let body =
-            Bytes::from(serde_json::to_vec(&serialized).map_err(|e| {
-                Error::new_encoding_error(format!("failed to encode options: {e}"))
-            })?);
+            if let Some(raw) = &opts.raw {
+                for (k, v) in raw.iter() {
+                    obj.insert(k.to_string(), v.clone());
+                }
+            }
+
+            Ok(Bytes::from(serde_json::to_vec(&serialized).map_err(
+                |e| Error::new_encoding_error(format!("failed to encode options: {e}")),
+            )?))
+        })?;
 
         let peer_addr = get_host_port_tuple_from_uri(&self.endpoint).unwrap_or_default();
         let canonical_addr =
@@ -580,7 +582,7 @@ impl<C: Client> Query<C> {
                 Duration::from_secs(1),
             );
 
-            sleep(cur_interval).await;
+            request_scope::retry_wait(sleep(cur_interval)).await;
         }
     }
 

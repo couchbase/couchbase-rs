@@ -36,6 +36,7 @@ use crate::options::agent::{
     ReconfigureAgentOptions, SeedConfig,
 };
 use crate::options::ondemand_agentmanager::OnDemandAgentManagerOptions;
+use crate::stats::StatsCollector;
 use crate::tls_config::TlsConfig;
 use tokio_util::sync::CancellationToken;
 
@@ -86,6 +87,10 @@ impl OnDemandAgentManager {
 
     pub fn get_cluster_agent(&self) -> Weak<Agent> {
         Arc::downgrade(&self.cluster_agent)
+    }
+
+    pub fn stats(&self) -> &Arc<StatsCollector> {
+        &self.opts.stats
     }
 
     pub async fn get_bucket_agent(
@@ -183,5 +188,30 @@ impl Drop for OnDemandAgentManager {
     fn drop(&mut self) {
         self.sdk_shutdown.cancel();
         info!("Dropping OnDemandAgentManager");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::authenticator::PasswordAuthenticator;
+    use crate::stats::StatsCollector;
+
+    #[test]
+    fn cluster_and_bucket_agents_get_the_managers_stats_collector() {
+        let stats = Arc::new(StatsCollector::new(true));
+        let opts = OnDemandAgentManagerOptions::new(
+            SeedConfig::new(),
+            Authenticator::PasswordAuthenticator(PasswordAuthenticator {
+                username: "user".to_string(),
+                password: "pass".to_string(),
+            }),
+        )
+        .stats(stats.clone());
+
+        let cluster = cluster_agent_options(&opts, &CancellationToken::new());
+        assert!(Arc::ptr_eq(&cluster.stats, &stats));
+        let bucket = bucket_agent_options(&opts, &CancellationToken::new(), "default");
+        assert!(Arc::ptr_eq(&bucket.stats, &stats));
     }
 }

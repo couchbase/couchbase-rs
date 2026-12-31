@@ -43,7 +43,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, error, trace, warn};
 use uuid::Uuid;
 
-use crate::memdx::client_response::ClientResponse;
+use crate::memdx::client_response::{ClientResponse, ReceivedAt};
 use crate::memdx::codec::KeyValueCodec;
 use crate::memdx::connection::{ConnectionType, Stream};
 use crate::memdx::datatype::DataTypeFlag;
@@ -60,6 +60,8 @@ use crate::memdx::packet::{RequestPacket, ResponsePacket};
 use crate::memdx::pendingop::ClientPendingOp;
 use crate::memdx::subdoc::SubdocRequestInfo;
 use crate::orphan_reporter::OrphanContext;
+use crate::stats::StatsCollector;
+use std::time::Instant;
 
 pub(crate) type OpaqueMap = HashMap<u32, SenderContext>;
 
@@ -113,6 +115,7 @@ pub struct ResponseContext {
 pub(crate) struct SenderContext {
     pub sender: ResponseSender,
     pub context: Option<ResponseContext>,
+    pub timed: bool,
 }
 
 struct ReadLoopOptions {
@@ -161,6 +164,8 @@ pub struct Client {
 
     closed: Arc<AtomicBool>,
     close_state: Arc<CloseState>,
+
+    stats: Arc<StatsCollector>,
 }
 
 impl Client {
@@ -283,6 +288,8 @@ impl Client {
                                     };
 
                                     if let Some(context) = context {
+                                        let read_at = context.timed.then(Instant::now);
+                                        let mut decompressed = false;
                                         if let Some(value) = &packet.value {
                                             if !opts.disable_decompression && (packet.datatype & u8::from(DataTypeFlag::Compressed) != 0) {
                                                 let mut decoder = Decoder::new();
@@ -300,6 +307,7 @@ impl Client {
 
                                                 packet.datatype &= !u8::from(DataTypeFlag::Compressed);
                                                 packet.value = Some(Bytes::from(new_value));
+                                                decompressed = true;
                                             }
                                         }
 
@@ -309,10 +317,16 @@ impl Client {
                                             map.insert(opaque, SenderContext {
                                                 sender: ResponseSender::Stream(sender.clone()),
                                                 context: context.context.clone(),
+                                                timed: context.timed,
                                             });
                                         }
 
-                                        let resp = ClientResponse::new(packet, context.context);
+                                        let received = read_at.map(|read| ReceivedAt {
+                                            read,
+                                            handed_over: if decompressed { Instant::now() } else { read },
+                                        });
+                                        let resp = ClientResponse::new(packet, context.context)
+                                            .with_received(received);
                                         if context.sender.send(Ok(resp)).await.is_err() {
                                             // A persistent op re-registered above would otherwise stay registered.
                                             requests.lock().unwrap().remove(&opaque);
@@ -445,6 +459,8 @@ impl Dispatcher for Client {
 
             closed,
             close_state,
+
+            stats: opts.stats,
         }
     }
 
@@ -455,10 +471,12 @@ impl Dispatcher for Client {
         response_context: Option<ResponseContext>,
     ) -> error::Result<ClientPendingOp> {
         let (response_tx, response_rx) = response_channel(is_persistent);
+        let timed = self.stats.is_enabled();
 
         let opaque = self.register_handler(SenderContext {
             sender: response_tx,
             context: response_context,
+            timed,
         });
         packet.opaque = Some(opaque);
         let op_code = packet.op_code;
@@ -475,9 +493,12 @@ impl Dispatcher for Client {
             opaque,
         );
 
+        let _write_buf = self.stats.write_buf(packet.encoded_len());
+        let started = timed.then(Instant::now);
         let mut writer = self.writer.lock().await;
         match writer.send(packet).await {
             Ok(_) => {
+                let written = started.map(|started| (started, Instant::now()));
                 // Disarm the guard — the ClientPendingOp now owns cleanup responsibility.
                 opaque_guard.disarm();
                 Ok(ClientPendingOp::new(
@@ -485,7 +506,8 @@ impl Dispatcher for Client {
                     self.opaque_map.clone(),
                     response_rx,
                     is_persistent,
-                ))
+                )
+                .with_written(written))
             }
             Err(e) => {
                 debug!(
