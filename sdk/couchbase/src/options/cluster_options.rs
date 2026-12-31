@@ -98,6 +98,8 @@ pub struct ClusterOptions {
     /// How many `Cluster` objects can be open at once before the SDK logs a warning. See
     /// [`ClusterOptions::max_allowed_instances`].
     pub max_allowed_instances: Option<usize>,
+    /// Configuration for periodic stats. See [`ClusterOptions::periodic_stats_options`].
+    pub periodic_stats_options: PeriodicStatsOptions,
 }
 
 impl Debug for ClusterOptions {
@@ -113,6 +115,7 @@ impl Debug for ClusterOptions {
             .field("orphan_reporter_options", &self.orphan_reporter_options)
             .field("log_redaction", &self.log_redaction)
             .field("max_allowed_instances", &self.max_allowed_instances)
+            .field("periodic_stats_options", &self.periodic_stats_options)
             .finish()
     }
 }
@@ -134,6 +137,7 @@ impl ClusterOptions {
             default_retry_strategy: None,
             log_redaction: None,
             max_allowed_instances: None,
+            periodic_stats_options: PeriodicStatsOptions::new(),
         }
     }
 
@@ -256,6 +260,12 @@ impl ClusterOptions {
     /// SDK logs a warning. The count is process-wide, so set the same limit on every `Cluster`.
     pub fn max_allowed_instances(mut self, max_allowed_instances: usize) -> Self {
         self.max_allowed_instances = Some(max_allowed_instances);
+        self
+    }
+
+    /// Sets the periodic stats configuration. See [`PeriodicStatsOptions`].
+    pub fn periodic_stats_options(mut self, periodic_stats_options: PeriodicStatsOptions) -> Self {
+        self.periodic_stats_options = periodic_stats_options;
         self
     }
 }
@@ -881,11 +891,436 @@ impl From<OrphanReporterOptions>
     }
 }
 
+/// One interval's periodic stats, as delivered to a [`PeriodicStatsOptions::callback`]: the
+/// text exactly as logged, and a JSON export.
+///
+/// **Unstable**: both formats may change in any release. Store them as an opaque blob for
+/// debugging; do not parse them.
+pub struct PeriodicStatsReport(couchbase_core::stats::PeriodicStatsReport);
+
+impl PeriodicStatsReport {
+    /// The human-readable stats, exactly as logged (one line per log event), joined by `\n`.
+    ///
+    /// **Unstable**: the format may change in any release.
+    pub fn text(&self) -> &str {
+        self.0.text()
+    }
+
+    /// The stats as a JSON object.
+    ///
+    /// **Unstable**: the schema may change in any release.
+    pub fn json(&self) -> &str {
+        self.0.json()
+    }
+}
+
+impl Debug for PeriodicStatsReport {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("PeriodicStatsReport")
+            .field("text", &self.text())
+            .finish()
+    }
+}
+
+/// Receives each interval's [`PeriodicStatsReport`]. See [`PeriodicStatsOptions::callback`].
+pub type PeriodicStatsCallback = Arc<dyn Fn(&PeriodicStatsReport) + Send + Sync>;
+
+/// What the SDK does with periodic stats. See [`PeriodicStatsOptions`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PeriodicStatsMode {
+    /// Collect stats, log each interval's report at INFO, and deliver it to the
+    /// [callback](PeriodicStatsOptions::callback), if one is set.
+    #[default]
+    Log,
+    /// Collect stats and deliver each interval's report to the
+    /// [callback](PeriodicStatsOptions::callback), but do not log it.
+    CollectOnly,
+    /// Do not collect stats. Nothing is logged and the callback is never called.
+    Disabled,
+}
+
+impl From<PeriodicStatsMode> for couchbase_core::stats::PeriodicStatsMode {
+    fn from(mode: PeriodicStatsMode) -> Self {
+        match mode {
+            PeriodicStatsMode::Log => couchbase_core::stats::PeriodicStatsMode::Log,
+            PeriodicStatsMode::CollectOnly => couchbase_core::stats::PeriodicStatsMode::CollectOnly,
+            PeriodicStatsMode::Disabled => couchbase_core::stats::PeriodicStatsMode::Disabled,
+        }
+    }
+}
+
+pub(crate) fn periodic_stats_mode_name(
+    mode: couchbase_core::stats::PeriodicStatsMode,
+) -> &'static str {
+    match mode {
+        couchbase_core::stats::PeriodicStatsMode::Log => "log",
+        couchbase_core::stats::PeriodicStatsMode::CollectOnly => "collect_only",
+        couchbase_core::stats::PeriodicStatsMode::Disabled => "disabled",
+    }
+}
+
+impl Display for PeriodicStatsMode {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.write_str(periodic_stats_mode_name((*self).into()))
+    }
+}
+
+/// Configuration for periodic stats.
+///
+/// The SDK collects operation, connection, network and process stats, and periodically
+/// reports a summary of them, logged at INFO under the `couchbase::stats` target (see
+/// [`PeriodicStatsMode`]). When something looks wrong in an interval (an operation failed, a
+/// connection dropped unexpectedly, the process was busy), the summary also breaks the
+/// interval down into sub-windows, so the problem can be placed in time. This is independent
+/// of tracing and metrics.
+///
+/// Fields left unset take SDK-chosen defaults, which may change between releases.
+///
+/// # Breakdown thresholds
+///
+/// The `breakdown_on_*` settings trigger the sub-window breakdown. Each is met when the
+/// interval's value is at least the threshold; 0 turns it off. A met threshold is named on the
+/// report's first line; the breakdown itself needs `sub_windows` of 2 or more.
+///
+/// # Example
+///
+/// ```rust
+/// use couchbase::authenticator::PasswordAuthenticator;
+/// use couchbase::options::cluster_options::{
+///     ClusterOptions, PeriodicStatsMode, PeriodicStatsOptions, PeriodicStatsReport,
+/// };
+/// use std::time::Duration;
+///
+/// let stats = PeriodicStatsOptions::new()
+///     .mode(PeriodicStatsMode::CollectOnly)
+///     .interval(Duration::from_secs(60))
+///     .sub_windows(6)
+///     .breakdown_on_request_errors(10)
+///     .callback(|report: &PeriodicStatsReport| {
+///         let _blob = report.json().to_string();
+///     });
+///
+/// let opts = ClusterOptions::new(PasswordAuthenticator::new("user", "pass").into())
+///     .periodic_stats_options(stats);
+/// ```
+#[derive(Default, Clone)]
+#[non_exhaustive]
+pub struct PeriodicStatsOptions {
+    /// What to do with the stats.
+    pub mode: Option<PeriodicStatsMode>,
+    /// How often a report is produced. Must be at least 10 seconds.
+    pub interval: Option<Duration>,
+    /// The number of sub-windows per interval, for the breakdown.
+    pub sub_windows: Option<u32>,
+    /// Time 1 request in this many. 1 times every request.
+    pub sample_every: Option<u32>,
+    /// Failed requests on one service that trigger a breakdown.
+    pub breakdown_on_request_errors: Option<u64>,
+    /// Requests on one service that the application stopped waiting for, which trigger a
+    /// breakdown.
+    pub breakdown_on_request_cancellations: Option<u64>,
+    /// Unexpected disconnects on one service that trigger a breakdown.
+    pub breakdown_on_unexpected_disconnects: Option<u64>,
+    /// The mean process CPU, as a percentage of all available cores, that triggers a
+    /// breakdown.
+    pub breakdown_on_avg_process_cpu_percent: Option<u32>,
+    /// The time a request spends delayed inside the SDK that triggers a breakdown.
+    pub breakdown_on_sdk_delay: Option<Duration>,
+    /// Receives each interval's report. See [`PeriodicStatsOptions::callback`].
+    pub callback: Option<PeriodicStatsCallback>,
+}
+
+impl Debug for PeriodicStatsOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        f.debug_struct("PeriodicStatsOptions")
+            .field("mode", &self.mode)
+            .field("interval", &self.interval)
+            .field("sub_windows", &self.sub_windows)
+            .field("sample_every", &self.sample_every)
+            .field(
+                "breakdown_on_request_errors",
+                &self.breakdown_on_request_errors,
+            )
+            .field(
+                "breakdown_on_request_cancellations",
+                &self.breakdown_on_request_cancellations,
+            )
+            .field(
+                "breakdown_on_unexpected_disconnects",
+                &self.breakdown_on_unexpected_disconnects,
+            )
+            .field(
+                "breakdown_on_avg_process_cpu_percent",
+                &self.breakdown_on_avg_process_cpu_percent,
+            )
+            .field("breakdown_on_sdk_delay", &self.breakdown_on_sdk_delay)
+            .field("callback", &self.callback.as_ref().map(|_| "<callback>"))
+            .finish()
+    }
+}
+
+impl PeriodicStatsOptions {
+    /// The shortest interval allowed.
+    pub const MIN_INTERVAL: Duration = Duration::from_secs(10);
+    /// The longest interval allowed.
+    pub const MAX_INTERVAL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+    /// The shortest sub-window allowed (`interval / sub_windows`).
+    pub const MIN_SUB_WINDOW: Duration = Duration::from_secs(1);
+    /// The most sub-windows allowed per interval.
+    pub const MAX_SUB_WINDOWS: u32 = 60;
+
+    /// Creates a new `PeriodicStatsOptions` with default values.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets what the SDK does with periodic stats.
+    pub fn mode(mut self, mode: PeriodicStatsMode) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// Sets how often a report is produced.
+    ///
+    /// Intervals are aligned to the wall clock (a 5 minute interval ends at :00, :05, and so
+    /// on), so the first interval is partial, as is the last, reported when the last `Cluster`
+    /// handle is dropped.
+    ///
+    /// Connecting fails with an invalid argument error if this is under
+    /// [`MIN_INTERVAL`](Self::MIN_INTERVAL) or over [`MAX_INTERVAL`](Self::MAX_INTERVAL).
+    pub fn interval(mut self, interval: Duration) -> Self {
+        self.interval = Some(interval);
+        self
+    }
+
+    /// Sets the number of sub-windows per interval, for the breakdown. Each sub-window is
+    /// `interval / sub_windows` long. 0 or 1 turns the breakdown off.
+    ///
+    /// Connecting fails with an invalid argument error if this is over
+    /// [`MAX_SUB_WINDOWS`](Self::MAX_SUB_WINDOWS), or makes a sub-window shorter than
+    /// [`MIN_SUB_WINDOW`](Self::MIN_SUB_WINDOW).
+    pub fn sub_windows(mut self, sub_windows: u32) -> Self {
+        self.sub_windows = Some(sub_windows);
+        self
+    }
+
+    /// Sets how many requests to time: 1 in this many. 1 times every request; raise it to
+    /// reduce the small per-request cost of timing on a busy application.
+    ///
+    /// Counts (attempts, errors, cancellations, connections, retries) stay exact. Latencies,
+    /// server durations and request phases come from timed requests only, so the reports show
+    /// their maxima as `samp_max`, and the SDK delay trigger can miss an untimed slow request.
+    ///
+    /// Connecting fails with an invalid argument error if this is 0.
+    pub fn sample_every(mut self, every: u32) -> Self {
+        self.sample_every = Some(every);
+        self
+    }
+
+    /// Sets how many failed requests on one service in an interval trigger a breakdown. 0 turns
+    /// this trigger off.
+    ///
+    /// Retried attempts, expected errors such as a document not being found, server-reported
+    /// timeouts and cancellations are not counted.
+    pub fn breakdown_on_request_errors(mut self, threshold: u64) -> Self {
+        self.breakdown_on_request_errors = Some(threshold);
+        self
+    }
+
+    /// Sets how many requests on one service in an interval that the application stopped
+    /// waiting for trigger a breakdown. 0 turns this trigger off.
+    ///
+    /// A request is cancelled when its operation's future is dropped before it completes, for
+    /// instance by `tokio::time::timeout`.
+    pub fn breakdown_on_request_cancellations(mut self, threshold: u64) -> Self {
+        self.breakdown_on_request_cancellations = Some(threshold);
+        self
+    }
+
+    /// Sets how many unexpected disconnects on one service in an interval trigger a breakdown.
+    /// 0 turns this trigger off.
+    pub fn breakdown_on_unexpected_disconnects(mut self, threshold: u64) -> Self {
+        self.breakdown_on_unexpected_disconnects = Some(threshold);
+        self
+    }
+
+    /// Sets the mean process CPU over an interval, as a percentage of all available cores,
+    /// that triggers a breakdown. 0 turns this trigger off.
+    ///
+    /// Connecting fails with an invalid argument error if this is over 100.
+    pub fn breakdown_on_avg_process_cpu_percent(mut self, threshold: u32) -> Self {
+        self.breakdown_on_avg_process_cpu_percent = Some(threshold);
+        self
+    }
+
+    /// Sets the longest time a request may spend delayed inside the SDK before it triggers a
+    /// breakdown. Zero turns this trigger off.
+    ///
+    /// Such delays point to the SDK being slow, starved or blocked, for instance by
+    /// application code blocking the async runtime's threads.
+    pub fn breakdown_on_sdk_delay(mut self, threshold: Duration) -> Self {
+        self.breakdown_on_sdk_delay = Some(threshold);
+        self
+    }
+
+    /// Sets a callback that receives each interval's [`PeriodicStatsReport`], in the
+    /// [`Log`](PeriodicStatsMode::Log) and [`CollectOnly`](PeriodicStatsMode::CollectOnly)
+    /// modes.
+    ///
+    /// # Where it runs
+    ///
+    /// - On a thread of the async runtime the `Cluster` was connected on, and for the final,
+    ///   partial interval on the thread that drops the last `Cluster` handle.
+    /// - Reports from every `Cluster` in the process are delivered one at a time, under a
+    ///   process-wide lock, so a slow callback holds up a runtime thread and every other
+    ///   `Cluster`'s report. Keep it quick: copy the report out or send it down a channel.
+    /// - Don't drop the last `Cluster` handle while holding a lock that the callback also
+    ///   takes: its final report is delivered on the dropping thread (even inside a callback),
+    ///   so it would deadlock.
+    /// - A panic in the callback is caught and logged at WARN; reporting carries on.
+    pub fn callback(
+        mut self,
+        callback: impl Fn(&PeriodicStatsReport) + Send + Sync + 'static,
+    ) -> Self {
+        self.callback = Some(Arc::new(callback));
+        self
+    }
+}
+
+impl PeriodicStatsOptions {
+    pub(crate) fn validate(&self) -> error::Result<()> {
+        self.clone()
+            .into_config(couchbase_core::client_ids::InstanceId::new_random())
+            .map(|_| ())
+    }
+
+    pub(crate) fn into_config(
+        self,
+        instance_id: couchbase_core::client_ids::InstanceId,
+    ) -> error::Result<couchbase_core::stats::PeriodicStatsConfig> {
+        let mut config = couchbase_core::stats::PeriodicStatsConfig::new(instance_id);
+        if let Some(mode) = self.mode {
+            config.mode = mode.into();
+        }
+        if let Some(interval) = self.interval {
+            config.interval = interval;
+        }
+        if let Some(sub_windows) = self.sub_windows {
+            config.sub_windows = sub_windows;
+        }
+        if let Some(every) = self.sample_every {
+            config.sample_every = every;
+        }
+        if let Some(threshold) = self.breakdown_on_request_errors {
+            config.thresholds.request_errors = threshold;
+        }
+        if let Some(threshold) = self.breakdown_on_request_cancellations {
+            config.thresholds.request_cancellations = threshold;
+        }
+        if let Some(threshold) = self.breakdown_on_unexpected_disconnects {
+            config.thresholds.unexpected_disconnects = threshold;
+        }
+        if let Some(threshold) = self.breakdown_on_avg_process_cpu_percent {
+            config.thresholds.avg_process_cpu_percent = threshold;
+        }
+        if let Some(threshold) = self.breakdown_on_sdk_delay {
+            config.thresholds.sdk_delay = threshold;
+        }
+        config.callback = self.callback.map(|callback| {
+            Arc::new(move |report: &couchbase_core::stats::PeriodicStatsReport| {
+                callback(&PeriodicStatsReport(report.clone()))
+            }) as _
+        });
+
+        let invalid = |field: &str, msg: String| {
+            Err(error::Error::invalid_argument(
+                format!("periodic_stats_options.{field}"),
+                msg,
+            ))
+        };
+        let (interval, sub_windows) = (config.interval, config.sub_windows);
+        if interval < Self::MIN_INTERVAL {
+            return invalid(
+                "interval",
+                format!(
+                    "the periodic stats interval must be at least {:?}, but is {interval:?}",
+                    Self::MIN_INTERVAL
+                ),
+            );
+        }
+        if interval > Self::MAX_INTERVAL {
+            return invalid(
+                "interval",
+                format!(
+                    "the periodic stats interval must be at most {:?}, but is {interval:?}",
+                    Self::MAX_INTERVAL
+                ),
+            );
+        }
+        if config.sample_every == 0 {
+            return invalid(
+                "sample_every",
+                "the periodic stats must time at least 1 request in every sample_every, which \
+                 must be at least 1, but is 0"
+                    .to_string(),
+            );
+        }
+        if sub_windows > Self::MAX_SUB_WINDOWS {
+            return invalid(
+                "sub_windows",
+                format!(
+                    "there can be at most {} periodic stats sub-windows, but there are {sub_windows}",
+                    Self::MAX_SUB_WINDOWS
+                ),
+            );
+        }
+        if sub_windows > 1 && interval / sub_windows < Self::MIN_SUB_WINDOW {
+            return invalid(
+                "sub_windows",
+                format!(
+                    "{sub_windows} periodic stats sub-windows of a {interval:?} interval are each shorter than {:?}",
+                    Self::MIN_SUB_WINDOW
+                ),
+            );
+        }
+        let cpu = config.thresholds.avg_process_cpu_percent;
+        if cpu > 100 {
+            return invalid(
+                "breakdown_on_avg_process_cpu_percent",
+                format!(
+                    "the CPU threshold is a percentage of all cores, at most 100, but is {cpu}"
+                ),
+            );
+        }
+        Ok(config)
+    }
+}
+
+impl Display for PeriodicStatsOptions {
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
+        write!(
+            f,
+            "{{ mode: {:?}, interval: {:?}, sub_windows: {:?}, sample_every: {:?}, breakdown_on_request_errors: {:?}, breakdown_on_request_cancellations: {:?}, breakdown_on_unexpected_disconnects: {:?}, breakdown_on_avg_process_cpu_percent: {:?}, breakdown_on_sdk_delay: {:?}, callback: {} }}",
+            self.mode,
+            self.interval,
+            self.sub_windows,
+            self.sample_every,
+            self.breakdown_on_request_errors,
+            self.breakdown_on_request_cancellations,
+            self.breakdown_on_unexpected_disconnects,
+            self.breakdown_on_avg_process_cpu_percent,
+            self.breakdown_on_sdk_delay,
+            self.callback.is_some(),
+        )
+    }
+}
+
 impl Display for ClusterOptions {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(
             f,
-            "{{ authenticator: {}, compression_mode: {:?}, tls_options: {}, tcp_keep_alive_time: {:?}, poller_options: {}, http_options: {}, kv_options: {}, orphan_reporter_options: {}, log_redaction: {:?} }}",
+            "{{ authenticator: {}, compression_mode: {:?}, tls_options: {}, tcp_keep_alive_time: {:?}, poller_options: {}, http_options: {}, kv_options: {}, orphan_reporter_options: {}, log_redaction: {:?}, periodic_stats_options: {} }}",
             self.authenticator,
             self.compression_mode,
             if let Some(tls) = &self.tls_options {tls.to_string()} else {"none".to_string()},
@@ -894,7 +1329,8 @@ impl Display for ClusterOptions {
             self.http_options,
             self.kv_options,
             self.orphan_reporter_options,
-            self.log_redaction
+            self.log_redaction,
+            self.periodic_stats_options
         )
     }
 }
@@ -948,5 +1384,122 @@ mod tests {
         let rendered = format!("{error} {error:?}");
         assert!(rendered.contains("client auth cert"), "{rendered}");
         assert!(!rendered.contains("S3CR3T"), "{rendered}");
+    }
+}
+
+#[cfg(test)]
+mod periodic_stats_tests {
+    use super::*;
+    use couchbase_core::client_ids::InstanceId;
+    use couchbase_core::stats::PeriodicStatsMode as CoreMode;
+
+    fn resolve(
+        opts: PeriodicStatsOptions,
+    ) -> error::Result<couchbase_core::stats::PeriodicStatsConfig> {
+        opts.into_config(InstanceId::new_random())
+    }
+
+    #[test]
+    fn defaults() {
+        let config = resolve(PeriodicStatsOptions::new()).unwrap();
+        assert_eq!(config.mode, CoreMode::Log);
+        assert_eq!(config.interval, Duration::from_secs(300));
+        assert_eq!(config.sub_windows, 5);
+        assert_eq!(config.sample_every, 1);
+        assert_eq!(config.thresholds.request_errors, 1);
+        assert_eq!(config.thresholds.request_cancellations, 10);
+        assert_eq!(config.thresholds.unexpected_disconnects, 1);
+        assert_eq!(config.thresholds.avg_process_cpu_percent, 90);
+        assert_eq!(config.thresholds.sdk_delay, Duration::from_secs(1));
+        assert!(config.callback.is_none());
+    }
+
+    #[test]
+    fn each_setter_maps_to_the_config() {
+        let opts = PeriodicStatsOptions::new()
+            .mode(PeriodicStatsMode::CollectOnly)
+            .interval(Duration::from_secs(60))
+            .sub_windows(6)
+            .sample_every(100)
+            .breakdown_on_request_errors(7)
+            .breakdown_on_request_cancellations(9)
+            .breakdown_on_unexpected_disconnects(8)
+            .breakdown_on_avg_process_cpu_percent(50)
+            .breakdown_on_sdk_delay(Duration::from_millis(250))
+            .callback(|_| {});
+        let user_callback = opts.callback.clone().unwrap();
+        let before = Arc::strong_count(&user_callback);
+        let config = resolve(opts).unwrap();
+        assert_eq!(config.mode, CoreMode::CollectOnly);
+        assert_eq!(config.interval, Duration::from_secs(60));
+        assert_eq!(config.sub_windows, 6);
+        assert_eq!(config.sample_every, 100);
+        assert_eq!(config.thresholds.request_errors, 7);
+        assert_eq!(config.thresholds.request_cancellations, 9);
+        assert_eq!(config.thresholds.unexpected_disconnects, 8);
+        assert_eq!(config.thresholds.avg_process_cpu_percent, 50);
+        assert_eq!(config.thresholds.sdk_delay, Duration::from_millis(250));
+        // The config holds the application's callback, not a copy of it.
+        assert!(config.callback.is_some());
+        assert_eq!(Arc::strong_count(&user_callback), before);
+        drop(config);
+        assert_eq!(Arc::strong_count(&user_callback), before - 1);
+    }
+
+    #[test]
+    fn validation() {
+        let opts = PeriodicStatsOptions::new;
+        let secs = Duration::from_secs;
+        let valid = [
+            opts().interval(secs(10)),
+            opts().interval(PeriodicStatsOptions::MAX_INTERVAL),
+            opts().interval(secs(10)).sub_windows(10),
+            opts().sub_windows(0),
+            opts().sub_windows(1),
+            opts().sub_windows(60),
+            opts().sample_every(1),
+            opts().breakdown_on_avg_process_cpu_percent(100),
+            opts()
+                .breakdown_on_request_errors(0)
+                .breakdown_on_request_cancellations(0)
+                .breakdown_on_unexpected_disconnects(0)
+                .breakdown_on_avg_process_cpu_percent(0)
+                .breakdown_on_sdk_delay(Duration::ZERO),
+        ];
+        for o in valid {
+            resolve(o.clone()).unwrap_or_else(|e| panic!("{o:?}: {e}"));
+        }
+
+        let invalid = [
+            (opts().interval(Duration::from_millis(9999)), "interval"),
+            (opts().interval(Duration::ZERO), "interval"),
+            (
+                opts().interval(PeriodicStatsOptions::MAX_INTERVAL + secs(1)),
+                "interval",
+            ),
+            (
+                opts().mode(PeriodicStatsMode::Disabled).interval(secs(1)),
+                "interval",
+            ),
+            (opts().interval(secs(10)).sub_windows(11), "sub_windows"),
+            (opts().sub_windows(61), "sub_windows"),
+            (opts().sub_windows(u32::MAX), "sub_windows"),
+            (opts().sample_every(0), "sample_every"),
+            (
+                opts().breakdown_on_avg_process_cpu_percent(101),
+                "breakdown_on_avg_process_cpu_percent",
+            ),
+        ];
+        for (o, field) in invalid {
+            let err = resolve(o.clone()).expect_err(&format!("{o:?}"));
+            match err.kind() {
+                error::ErrorKind::InvalidArgument(e) => assert_eq!(
+                    e.arg().unwrap_or_default(),
+                    format!("periodic_stats_options.{field}"),
+                    "{o:?}"
+                ),
+                other => panic!("{o:?}: expected InvalidArgument, got {other:?}"),
+            }
+        }
     }
 }
