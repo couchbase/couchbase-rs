@@ -100,6 +100,25 @@ message ClusterConfig {
     optional bool enable_app_telemetry = 32;
     optional int32 app_telemetry_ping_interval_secs = 33;
     optional int32 app_telemetry_ping_timeout_secs = 34;
+
+    // SDK-RFC 87 (Enhanced Supportability) periodic stats.  Behind cap SDK_SUPPORTABILITY_RFC_87_PERIODIC_STATS.
+    optional PeriodicStatsConfig periodic_stats_config = 35;
+}
+
+// The performer applies each field that is set to the SDK's periodic stats setting of the same name, and leaves the
+// SDK's default for each that isn't.
+message PeriodicStatsConfig {
+    optional PeriodicStatsMode mode = 1;
+    optional int32 interval_secs = 2;
+    optional int32 sub_windows = 3;
+    optional int32 sample_every = 4;
+}
+
+// Each maps to the SDK's periodic stats mode of the same name.
+enum PeriodicStatsMode {
+    PERIODIC_STATS_MODE_LOG = 0;
+    PERIODIC_STATS_MODE_COLLECT_ONLY = 1;
+    PERIODIC_STATS_MODE_DISABLED = 2;
 }
 
 message Authenticator {
