@@ -70,6 +70,10 @@ impl CouchbaseCoreKvClient {
     }
 
     fn expiry_to_seconds(expiry: Duration) -> error::Result<u32> {
+        if expiry.is_zero() {
+            return Ok(0); // never expires
+        }
+
         if expiry.as_millis() < 1000 {
             return Ok(1); // minimum 1 second
         }
@@ -758,5 +762,25 @@ impl CouchbaseCoreKvClient {
                 .map(|t| MutationToken::new(t, self.bucket_name.clone())),
             entries: entries.into_iter().map(|x| x.unwrap()).collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_expiry_means_never_expires() {
+        assert_eq!(
+            CouchbaseCoreKvClient::expiry_to_seconds(Duration::ZERO).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn sub_second_expiry_is_rounded_up_to_one_second() {
+        for expiry in [Duration::from_nanos(1), Duration::from_millis(999)] {
+            assert_eq!(CouchbaseCoreKvClient::expiry_to_seconds(expiry).unwrap(), 1);
+        }
     }
 }

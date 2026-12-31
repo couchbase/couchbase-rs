@@ -543,7 +543,7 @@ impl Collection {
     /// # Arguments
     ///
     /// * `id` — The document key.
-    /// * `expiry` — The new expiry duration from now.
+    /// * `expiry` — The new expiry duration from now. Use `Duration::ZERO` to remove expiry.
     /// * `options` — Optional [`TouchOptions`].
     pub async fn touch(
         &self,
